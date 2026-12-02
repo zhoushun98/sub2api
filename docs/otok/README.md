@@ -123,10 +123,12 @@ export GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=30
 git fetch upstream --tags
 git checkout main && git merge --ff-only upstream/main && git push origin main   # 可选：更新镜像分支
 git checkout otok
-git merge v0.2.19            # 换成要同步的官方 tag（实际合并 tag 之后的 VERSION 同步提交，见下文）
+git merge v0.2.27            # 换成要同步的官方 tag
 ```
 
-上游的 `VERSION` 是在打 tag **之后**才由 `chore: sync VERSION to <版本> [skip ci]` 提交同步的，tag 本身的 `VERSION` 还是上一版。发版时 CI 要求 tag 里的上游版本等于 `VERSION`，所以实际合并的是 tag 之后这一条同步提交（`git log --oneline v<新版本>..upstream/main` 找到它，确认它和 tag 之间没有别的提交），不要手改 `VERSION`。
+从 v0.2.27 起，上游先提交 `chore: release v<版本>` 更新 `VERSION` 再打 tag，tag 本身的 `VERSION` 就是新版本，直接合并 tag。合并前用 `git show v<新版本>:backend/cmd/server/VERSION` 确认；tag 之后 `upstream/main` 上的提交属于下一版，不要合进来。发版时 CI 要求 tag 里的上游版本等于 `VERSION`，不要手改 `VERSION`。
+
+v0.2.19～v0.2.26 的 `VERSION` 是打 tag 之后才由 `chore: sync VERSION to <版本> [skip ci]` 同步的，所以历史上那几次合并的是 tag 之后的这条同步提交，不是 tag 本身。
 
 有冲突时：
 
