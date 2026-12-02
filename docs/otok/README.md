@@ -36,7 +36,7 @@
   - 做法：`/v1/messages` 的非流式请求等上游超过 45 秒后，先回 200 头，再每 45 秒写一个空白（JSON 允许前导空白），最终正文仍是一份完整 JSON。45 秒内完成的请求完全不受影响；流式请求见下一条。
   - 心跳字节不计入 `Size()` / `Written()`，handler 里「已写出内容则不再切换账号」等上游判断照常工作，心跳期间上游失败仍会切换账号。
   - 代价：心跳开始后状态码固定为 200，之后的错误以 200 + 错误 JSON 返回（与上游生图 JSON 保活的取舍相同）；同时按非流式带内错误标记给 ops，错误日志里的状态码、错误类型与关闭保活时一致。
-  - 只覆盖 Anthropic 平台分组的 `/v1/messages`；OpenAI 的非流式请求也会被 125 秒断开，但网关对上游走流式，断开后上游即停止生成，不会多扣费。
+  - 只覆盖 Anthropic 平台分组的 `/v1/messages`。OpenAI 的非流式请求同样会在约 125 秒被断开，但 OpenAI 转发的上游请求不随客户端断开而取消（`detachUpstreamContext`）：断开后网关最多再等 `gateway.stream_data_interval_timeout`（默认 180 秒）读完上游响应，照常记账、扣用户费用，超过这个时限才取消上游请求。所以我们一般不会被多扣，但用户付了费却拿不到结果；目前没给 OpenAI 入口接保活。
   - 环境变量：`OTOK_CLAUDE_NONSTREAM_KEEPALIVE_SECONDS` 调整间隔（5～90 秒，默认 45），设为 `0` 关闭。
   - 代码在 `handler/otok_claude_nonstream_keepalive.go`，钩子在 `gateway_handler.go` 的 `Messages`。
 - **Claude 流式保活（等上游响应头阶段）**：上游自带的流式心跳只在等并发槽时和上游开始回流之后生效；从发出上游请求到收到响应头之间网关不写任何字节，上游排队或卡住超过约 120 秒时 Cloudflare 直接给客户端回 524（nginx 记 499、`rt≈125`、`resp_bytes=0`）。2026-11-13 一天约 100 条，主要是 ZY-Claude满分，这类请求不记账、不扣用户费。
