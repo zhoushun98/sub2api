@@ -33,7 +33,8 @@ const (
 	// otokUSDTMinPayDelay：转账区块时间至少晚于下单时间这么久，才会匹配到该订单。
 	// 正常用户不可能在下单后几秒内完成转账并上链；更早的转账多半是别人的迟到付款。
 	otokUSDTMinPayDelay = 10 * time.Second
-	// otokUSDTExpiredRecoverAge：上游只接受 5 分钟内过期的订单入账，超过时先刷新 updated_at。
+	// otokUSDTExpiredRecoverAge：上游 v0.2.28 之前只接受 5 分钟内过期的订单入账，超过时先刷新 updated_at。
+	// v0.2.28 起上游 toPaid 不再限制过期时长，这次刷新已非必需，保留不影响入账。
 	otokUSDTExpiredRecoverAge = 4 * time.Minute
 	otokUSDTHTTPTimeout       = 15 * time.Second
 )
@@ -379,7 +380,8 @@ func (s *OtokUSDTService) creditBoundTransfer(ctx context.Context, t *otokUSDTTr
 	}
 
 	if order.Status == OrderStatusExpired && time.Since(order.UpdatedAt) > otokUSDTExpiredRecoverAge {
-		// 上游 toPaid 只接受 5 分钟宽限内的过期订单；USDT 预留期内到账的订单先刷新时间再入账。
+		// 上游 v0.2.28 之前 toPaid 只接受 5 分钟宽限内的过期订单，USDT 预留期内到账的订单先刷新时间再入账；
+		// v0.2.28 起上游不再限制，这里只是多一次无害的 UPDATE。
 		if _, err := s.entClient.PaymentOrder.Update().
 			Where(paymentorder.IDEQ(order.ID), paymentorder.StatusEQ(OrderStatusExpired)).
 			SetUpdatedAt(time.Now()).Save(ctx); err != nil {

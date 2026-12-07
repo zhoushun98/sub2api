@@ -123,7 +123,7 @@ export GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=30
 git fetch upstream --tags
 git checkout main && git merge --ff-only upstream/main && git push origin main   # 可选：更新镜像分支
 git checkout otok
-git merge v0.2.27            # 换成要同步的官方 tag
+git merge v0.2.28            # 换成要同步的官方 tag
 ```
 
 从 v0.2.27 起，上游先提交 `chore: release v<版本>` 更新 `VERSION` 再打 tag，tag 本身的 `VERSION` 就是新版本，直接合并 tag。合并前用 `git show v<新版本>:backend/cmd/server/VERSION` 确认；tag 之后 `upstream/main` 上的提交属于下一版，不要合进来。发版时 CI 要求 tag 里的上游版本等于 `VERSION`，不要手改 `VERSION`。
@@ -148,7 +148,8 @@ pnpm run typecheck && pnpm run test:run && pnpm run build
 
 4. 重点回归：
    - 上游有没有改动 `payment_order.go` 的下单流程。
-   - `toPaid` 的状态判断与 5 分钟宽限期。
+   - `toPaid` 的状态判断。v0.2.28 起上游取消了过期订单的 5 分钟宽限期，过期订单收到成功回调一律入账；USDT 能否入账由自己的保留期决定，不受影响。
+   - 过期任务 `ExpireTimedOutOrders` 与 `checkPaid`。v0.2.28 起 `QueryOrder` 报错时订单在过期后最多再保持 pending 1 小时；USDT 的 `QueryOrder` 恒返回 pending、不报错，订单照常按时过期。**不要让它返回 error**。
    - `payment.Provider` 接口。
    - `PaymentView.vue` 的付款面板。
    - 这些都是 USDT 功能依赖的上游行为。
