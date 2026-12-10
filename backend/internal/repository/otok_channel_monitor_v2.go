@@ -39,6 +39,12 @@ func otokLiveChannelMonitorV2GroupIDs(ctx context.Context, db *sql.DB, ids []int
 	return otokKeepLiveGroupIDs(ids, live)
 }
 
+// otokChannelMonitorV2ClientQuotaCaseSQL 是 service.otokChannelMonitorV2ClientQuota 的 SQL 版本，
+// 拼进上游错误聚合 SQL（channelMonitorV2ErrorAggregationSQL）的 CASE，位置在「429 → rate_or_capacity」之前，
+// 让本站拦下的用户 / key 额度用完归为 quota_or_balance，不再算进分组可用率。
+// 关键词必须与 service 侧一致（单测校验）；text 已在上游 SQL 里转成小写。
+const otokChannelMonitorV2ClientQuotaCaseSQL = `WHEN text LIKE ANY(ARRAY['%额度已用完%','%限额已用完%','%usage limit exceeded%','%usage quota exhausted%']) THEN 'quota_or_balance'`
+
 // otokKeepLiveGroupIDs 按原顺序保留 live 中存在的 id。
 // group_ids 为空在上游表示「监控全部分组」，所以勾选的分组全被删光时保留原值，
 // 避免监控范围突然从几个分组放大到全部分组。

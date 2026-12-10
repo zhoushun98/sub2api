@@ -51,6 +51,11 @@
   - 只接了 HTTP 路径（线上 OpenAI 账号都不走 WS）。`Encrypted function output…`、`amsg_*` 条目、tool history 之类的密文报错不在现有剥离范围内，没有处理。
   - 代码在 `service/otok_encrypted_context.go`，钩子在 `openai_gateway_forward.go` 的 `Forward`。
 - **渠道监控剔除已删除分组**：上游删除分组（软删除）时不会把它从渠道监控 V2 的「监控分组」勾选（`channel_monitor_v2_config.group_ids`）里移掉；设置面板只列现存分组，残留的 id 看不到也取消不了，而 matrix 查询不过滤已删除分组、管理员视角又不按可用分组收窄，于是已删除分组的卡片一直留在渠道状态页。fork 在读、写配置时都剔掉已删除的分组 id（停用的分组保留）；勾选的分组全被删光时保留原值，因为空列表在上游表示「全部分组」。代码在 `repository/otok_channel_monitor_v2.go`，钩子在 `channel_monitor_v2_repo.go` 的 `GetConfig`、`UpdateConfig`。
+- **渠道监控不把用户自己的额度用完算进可用率**：上游的错误分类里，`quota_or_balance` 只认上游供应商的英文报错（`quota exceeded`、`insufficient balance` 等），本站自己拦下的「API key 额度已用完」（429）会落到后面的「429 → `rate_or_capacity`」，被当成渠道容量问题算进可用率。2026-12-10 一个用户的 key 额度用完后，脚本每分钟重试约 35 次，「GPT 稳定」的可用率掉到 13%，卡片显示「异常」。
+  - fork 在 429 规则之前加一条：错误文本含 `额度已用完`、`限额已用完`（key 的总额度和 5 小时 / 日 / 7 天限额）、`usage limit exceeded`（订阅的日 / 周 / 月限额）、`usage quota exhausted`（用户的平台额度）时归为 `quota_or_balance`。线上这一类默认被忽略。
+  - 只收额度类。账号并发打满（`Concurrency limit exceeded for account`）、排队已满（`Too many pending requests`）、分组和用户的 RPM 限制同样是本站返回的 429，但反映的是渠道容量或限流配置，仍归 `rate_or_capacity`。
+  - 已聚合的历史数据不会自动重算。没有提升 taxonomy 版本：版本号一变，按版本过滤的历史分类数据会整体查不到。要让历史时段也按新规则显示，按 `../CLAUDE.md`「渠道监控 V2」一节的回填办法重算那段时间。
+  - 聚合 SQL 和 Go 分类函数（后台错误明细用）各接一处钩子，关键词两边必须一致：代码在 `service/otok_channel_monitor_v2.go`、`repository/otok_channel_monitor_v2.go`，单测会检查 SQL 钩子还在、位置在 429 规则之前、关键词与 Go 侧一致。
 - **禁用后台「在线更新」**：定制版只能通过镜像升级，防止被官方二进制覆盖。
 - **GHCR 自动构建镜像**：`.github/workflows/otok-image.yml`。
 

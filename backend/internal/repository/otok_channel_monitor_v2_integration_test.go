@@ -56,3 +56,48 @@ func TestOtokChannelMonitorV2ConfigDropsDeletedGroups(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []int64{deleted.ID}, cfg.GroupIDs)
 }
+
+// 本站拦下的 key 额度用完（429）聚合成 quota_or_balance；账号并发打满的 429 仍是 rate_or_capacity。
+func TestOtokChannelMonitorV2AggregatesClientQuotaAsQuotaOrBalance(t *testing.T) {
+	ctx := context.Background()
+	client := testEntClient(t)
+	repo := &channelMonitorV2Repository{db: integrationDB}
+	suffix := time.Now().UnixNano()
+
+	group, err := client.Group.Create().SetName(fmt.Sprintf("otok-monitor-quota-%d", suffix)).SetPlatform(service.PlatformOpenAI).Save(ctx)
+	require.NoError(t, err)
+	bucket := time.Now().UTC().Truncate(time.Minute).Add(-3 * time.Hour)
+	t.Cleanup(func() {
+		_, _ = integrationDB.ExecContext(ctx, `DELETE FROM ops_error_logs WHERE group_id = $1`, group.ID)
+		_, _ = integrationDB.ExecContext(ctx, `DELETE FROM channel_monitor_v2_error_metrics_1m WHERE group_id = $1`, group.ID)
+		_, _ = integrationDB.ExecContext(ctx, `DELETE FROM channel_monitor_v2_metrics_1m WHERE group_id = $1`, group.ID)
+		_, _ = integrationDB.ExecContext(ctx, `DELETE FROM channel_monitor_v2_user_metrics_1m WHERE group_id = $1`, group.ID)
+		_, _ = integrationDB.ExecContext(ctx, `DELETE FROM groups WHERE id = $1`, group.ID)
+	})
+
+	insert := func(requestID, owner, message, body string, businessLimited bool) {
+		_, err := integrationDB.ExecContext(ctx, `
+			INSERT INTO ops_error_logs (request_id, group_id, platform, model, status_code, error_phase, error_type,
+				error_owner, error_source, error_message, error_body, is_business_limited, created_at)
+			VALUES ($1, $2, 'openai', 'gpt-5', 429, 'request', 'api_error', $3, 'client_request', $4, $5, $6, $7)`,
+			requestID, group.ID, owner, message, body, businessLimited, bucket.Add(10*time.Second))
+		require.NoError(t, err)
+	}
+	insert(fmt.Sprintf("otok-quota-%d", suffix), "client", "API key 额度已用完", `{"code":"API_KEY_QUOTA_EXHAUSTED","message":"API key 额度已用完"}`, true)
+	insert(fmt.Sprintf("otok-capacity-%d", suffix), "platform", "Concurrency limit exceeded for account, please retry later", "", true)
+
+	require.NoError(t, repo.RecomputeRange(ctx, bucket, bucket.Add(time.Minute)))
+
+	rows, err := integrationDB.QueryContext(ctx, `SELECT error_category, error_requests FROM channel_monitor_v2_error_metrics_1m WHERE group_id = $1 AND bucket_start = $2`, group.ID, bucket)
+	require.NoError(t, err)
+	defer func() { _ = rows.Close() }()
+	got := map[string]int64{}
+	for rows.Next() {
+		var category string
+		var count int64
+		require.NoError(t, rows.Scan(&category, &count))
+		got[category] = count
+	}
+	require.NoError(t, rows.Err())
+	require.Equal(t, map[string]int64{"quota_or_balance": 1, "rate_or_capacity": 1}, got)
+}

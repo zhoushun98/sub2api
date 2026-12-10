@@ -39,6 +39,9 @@ func ClassifyChannelMonitorV2Error(input ChannelMonitorV2ErrorInput) string {
 	if channelMonitorV2ContainsAny(text, "run out of credits", "insufficient balance", "insufficient quota", "subscription", "quota exceeded", "billing hard limit") {
 		return "quota_or_balance"
 	}
+	if otokChannelMonitorV2ClientQuota(text) { // otok
+		return "quota_or_balance" // otok
+	} // otok
 	if channelMonitorV2ContainsAny(text, "no available accounts", "no healthy account", "no healthy upstream account", "failover budget exhausted", "account pool") {
 		return "account_pool_unavailable"
 	}

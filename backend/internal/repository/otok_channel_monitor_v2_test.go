@@ -5,11 +5,30 @@ package repository
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
+
+// 合并上游后钩子可能丢失或被挪到 429 规则之后，这里兜底。
+func TestOtokChannelMonitorV2ClientQuotaHookInAggregationSQL(t *testing.T) {
+	sql := channelMonitorV2ErrorAggregationSQL
+	hook := strings.Index(sql, otokChannelMonitorV2ClientQuotaCaseSQL)
+	require.GreaterOrEqual(t, hook, 0, "错误聚合 SQL 缺少 otok 钩子")
+	rateRule := strings.Index(sql, "WHEN status_code = 429")
+	require.GreaterOrEqual(t, rateRule, 0)
+	require.Less(t, hook, rateRule, "otok 钩子必须在 429 → rate_or_capacity 规则之前")
+}
+
+func TestOtokChannelMonitorV2ClientQuotaSQLMatchesGoNeedles(t *testing.T) {
+	for _, needle := range service.OtokChannelMonitorV2ClientQuotaNeedles() {
+		require.Containsf(t, otokChannelMonitorV2ClientQuotaCaseSQL, "'%"+needle+"%'", "SQL 缺少 Go 侧关键词 %q", needle)
+	}
+	require.Equal(t, len(service.OtokChannelMonitorV2ClientQuotaNeedles()), strings.Count(otokChannelMonitorV2ClientQuotaCaseSQL, "'%"))
+}
 
 func TestOtokKeepLiveGroupIDs(t *testing.T) {
 	live := map[int64]struct{}{3: {}, 9: {}}
