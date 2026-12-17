@@ -22,6 +22,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+	"go.uber.org/zap"
 )
 
 // ---- writer ----
@@ -124,6 +125,38 @@ func TestOtokJSONKeepalive_HeaderAccessStopsHeartbeat(t *testing.T) {
 	require.Equal(t, padding, w.padding)
 }
 
+// 上游 v0.2.30 的非流式断连续跑只把上游请求和客户端解绑，c.Request.Context() 仍随客户端断开而取消：
+// 心跳必须在客户端断开时停止，不能在续跑期间（默认最长 1800 秒）一直往死连接上写。
+// 上游以后如果改成把 c.Request 换成不随客户端取消的 context，这个用例会失败，届时要改心跳的停止条件。
+func TestOtokJSONKeepalive_StopsOnClientDisconnectWithDrainEnabled(t *testing.T) {
+	c, _ := newOtokKeepaliveTestContext()
+	clientCtx, disconnect := context.WithCancel(c.Request.Context())
+	defer disconnect()
+	c.Request = c.Request.WithContext(clientCtx)
+
+	cfg := &config.Config{}
+	cfg.Gateway.NonStreamClientDisconnectTimeout = 60
+	h := &GatewayHandler{cfg: cfg}
+	_, drain, cleanup := h.prepareNonStreamDisconnectDrain(c, zap.NewNop(), false)
+	defer cleanup()
+	require.NotNil(t, drain, "续跑应已开启")
+
+	stop := otokStartJSONKeepalive(c, 2*time.Millisecond)
+	defer stop()
+	w := waitOtokKeepaliveCommitted(t, c)
+
+	disconnect()
+	// 断开瞬间可能还有一拍在途，稍等之后心跳字节数不应再增长。
+	time.Sleep(10 * time.Millisecond)
+	w.mu.Lock()
+	padding := w.padding
+	w.mu.Unlock()
+	time.Sleep(30 * time.Millisecond)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	require.Equal(t, padding, w.padding)
+}
+
 func TestOtokClaudeNonstreamKeepalive_StreamIsNoop(t *testing.T) {
 	c, _ := newOtokKeepaliveTestContext()
 	original := c.Writer
@@ -159,9 +192,11 @@ type otokSlowUpstreamReply struct {
 
 // otokSlowAnthropicUpstream 按账号返回延迟响应，模拟生成很久的非流式上游。
 type otokSlowAnthropicUpstream struct {
-	replies map[int64]otokSlowUpstreamReply
-	mu      sync.Mutex
-	calls   map[int64]int
+	replies  map[int64]otokSlowUpstreamReply
+	mu       sync.Mutex
+	calls    map[int64]int
+	finished map[int64]int // 等满 delay 后正常返回的次数
+	canceled map[int64]int // 等待期间请求 context 被取消的次数
 }
 
 func (u *otokSlowAnthropicUpstream) Do(req *http.Request, _ string, accountID int64, _ int) (*http.Response, error) {
@@ -175,7 +210,13 @@ func (u *otokSlowAnthropicUpstream) Do(req *http.Request, _ string, accountID in
 	}
 	select {
 	case <-time.After(reply.delay):
+		u.mu.Lock()
+		u.finished[accountID]++
+		u.mu.Unlock()
 	case <-req.Context().Done():
+		u.mu.Lock()
+		u.canceled[accountID]++
+		u.mu.Unlock()
 		return nil, req.Context().Err()
 	}
 	contentType := reply.contentType
@@ -200,6 +241,18 @@ func (u *otokSlowAnthropicUpstream) callCount(accountID int64) int {
 	return u.calls[accountID]
 }
 
+func (u *otokSlowAnthropicUpstream) finishedCount(accountID int64) int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.finished[accountID]
+}
+
+func (u *otokSlowAnthropicUpstream) canceledCount(accountID int64) int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.canceled[accountID]
+}
+
 type otokKeepaliveAccountRepoStub struct {
 	service.AccountRepository
 }
@@ -219,6 +272,7 @@ const otokKeepaliveSuccessBody = `{"id":"msg_1","type":"message","role":"assista
 type otokKeepaliveFixture struct {
 	server   *httptest.Server
 	upstream *otokSlowAnthropicUpstream
+	handler  *GatewayHandler
 }
 
 func newOtokKeepaliveFixture(t *testing.T, interval time.Duration, replies map[int64]otokSlowUpstreamReply) *otokKeepaliveFixture {
@@ -249,7 +303,7 @@ func newOtokKeepaliveFixture(t *testing.T, interval time.Duration, replies map[i
 			AccountGroups: []service.AccountGroup{{AccountID: id, GroupID: groupID}},
 		})
 	}
-	upstream := &otokSlowAnthropicUpstream{replies: replies, calls: map[int64]int{}}
+	upstream := &otokSlowAnthropicUpstream{replies: replies, calls: map[int64]int{}, finished: map[int64]int{}, canceled: map[int64]int{}}
 
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	schedulerSnapshot := service.NewSchedulerSnapshotService(&fakeSchedulerCache{accounts: accounts}, nil, nil, nil, nil)
@@ -284,7 +338,14 @@ func newOtokKeepaliveFixture(t *testing.T, interval time.Duration, replies map[i
 	})
 	server := httptest.NewServer(router)
 	t.Cleanup(server.Close)
-	return &otokKeepaliveFixture{server: server, upstream: upstream}
+	return &otokKeepaliveFixture{server: server, upstream: upstream, handler: h}
+}
+
+// enableDisconnectDrain 打开上游 v0.2.30 的非流式断连续跑（线上默认 1800 秒，fixture 默认关闭）。
+func (f *otokKeepaliveFixture) enableDisconnectDrain(seconds int) {
+	cfg := &config.Config{RunMode: config.RunModeSimple}
+	cfg.Gateway.NonStreamClientDisconnectTimeout = seconds
+	f.handler.cfg = cfg
 }
 
 // post 发出非流式请求，返回收到响应头的耗时、状态码和完整正文。
@@ -337,6 +398,40 @@ func TestOtokMessagesNonstreamKeepalive_SlowUpstreamGetsEarlyBytes(t *testing.T)
 	require.Equal(t, "done", gjson.GetBytes(body, "content.0.text").String())
 	require.Equal(t, 1, f.upstream.callCount(9601))
 	require.Empty(t, opsErrorLogQueueEntries(t))
+}
+
+// 保活与上游 v0.2.30 的非流式断连续跑同时开启（线上的实际组合）：慢请求照常先收到心跳、正文完整；
+// 客户端收到心跳后断开，上游请求不被取消，跑完为止。
+func TestOtokMessagesNonstreamKeepalive_WithDisconnectDrain(t *testing.T) {
+	f := newOtokKeepaliveFixture(t, 30*time.Millisecond, map[int64]otokSlowUpstreamReply{
+		9601: {delay: 300 * time.Millisecond, status: http.StatusOK, body: otokKeepaliveSuccessBody},
+	})
+	f.enableDisconnectDrain(60)
+
+	headerAt, status, body := f.post(t, false)
+	require.Less(t, headerAt, 250*time.Millisecond, "响应头应在上游完成前由心跳提交")
+	require.Equal(t, http.StatusOK, status)
+	require.True(t, strings.HasPrefix(string(body), " \n"), "应带心跳空白")
+	require.True(t, json.Valid(body), string(body))
+	require.Equal(t, "done", gjson.GetBytes(body, "content.0.text").String())
+	require.Equal(t, 1, f.upstream.finishedCount(9601))
+
+	clientCtx, disconnect := context.WithCancel(context.Background())
+	defer disconnect()
+	reqBody := `{"model":"claude-sonnet-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`
+	req, err := http.NewRequestWithContext(clientCtx, http.MethodPost, f.server.URL+"/v1/messages", bytes.NewBufferString(reqBody))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := f.server.Client().Do(req) // 心跳提交响应头后返回，此时上游还没跑完
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, 1, f.upstream.finishedCount(9601), "收到响应头时第二个请求的上游应还在跑")
+	disconnect()
+	_ = resp.Body.Close()
+
+	require.Eventually(t, func() bool { return f.upstream.finishedCount(9601) == 2 }, 3*time.Second, 10*time.Millisecond,
+		"客户端断开后上游请求应继续跑完")
+	require.Zero(t, f.upstream.canceledCount(9601), "客户端断开不应取消上游请求")
 }
 
 // 上游在保活间隔内完成：行为与原来完全一致，没有心跳空白。
