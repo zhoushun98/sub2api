@@ -32,7 +32,8 @@
   - 环境变量：`OTOK_QUALITY_DISABLED=1` 关闭本实例的调度。旧的 `OTOK_PELICAN_DISABLED`、`OTOK_PELICAN_BASE_URL` 不再读取。
   - 旧数据：旧方案的表 `otok_pelican_rounds` / `otok_pelican_runs`（迁移 `otok_0003`，已发布不能删）、settings 里的 `otok_pelican` / `otok_pelican_probe_user_id`、内部用户 `pelican-probe@otok.internal` 及其 `otok-pelican-*` key 都没有自动清理，留着是为了能回滚到 0.2.25-otok.1。确认不回滚后手工清理（先备份）：先在后台禁用这个用户和它的 key（专属倍率 0.0001，留着有风险；走后台才能即时生效），再删两条 settings、DROP 两张旧表。回滚到旧版时，旧总开关若还开着，约 1 分钟后会恢复旧的定时测试。
   - 代码在 `service/otok_quality_*.go`、`handler/otok_quality_handler.go`、`migrations/otok_0006_quality.sql`、`frontend/src/otok/quality.ts`、`api/otok/quality.ts`、`components/otok/quality/`、`views/user/otok/OtokQualityView.vue`、`views/admin/otok/OtokQualitySettingsView.vue`。设计稿见 [specs/2026-11-26-quality-check-design.md](specs/2026-11-26-quality-check-design.md)。
-- **Claude 非流式保活**：otokapi.com 前面的 Cloudflare 在源站约 125 秒没有任何响应时会断开（客户端收到 524）。非流式请求要等上游生成完才有响应，长输出经常超时；断开后网关不记账、不扣用户费，但上游照样跑完并向我们扣费。
+- **Claude 非流式保活**：otokapi.com 前面的 Cloudflare 在源站约 125 秒没有任何响应时会断开（客户端收到 524）。非流式请求要等上游生成完才有响应，长输出经常超时；v0.2.29 及之前断开后网关不记账、不扣用户费，但上游照样跑完并向我们扣费。
+  - v0.2.30 起上游自己补上了记账：Anthropic 网关的非流式请求（Messages / Chat Completions / Responses）在客户端断开后继续等上游跑完并照常记账、扣用户费（`gateway.non_stream_client_disconnect_timeout`，默认 1800 秒，`0` 恢复断开即取消；等待期间一直占着用户和账号的并发名额）。保活和它不冲突：`c.Request.Context()` 仍随客户端断开而取消，心跳在断开时就停。保活现在的作用是让用户拿得到结果，而不是防漏记。
   - 做法：`/v1/messages` 的非流式请求等上游超过 45 秒后，先回 200 头，再每 45 秒写一个空白（JSON 允许前导空白），最终正文仍是一份完整 JSON。45 秒内完成的请求完全不受影响；流式请求见下一条。
   - 心跳字节不计入 `Size()` / `Written()`，handler 里「已写出内容则不再切换账号」等上游判断照常工作，心跳期间上游失败仍会切换账号。
   - 代价：心跳开始后状态码固定为 200，之后的错误以 200 + 错误 JSON 返回（与上游生图 JSON 保活的取舍相同）；同时按非流式带内错误标记给 ops，错误日志里的状态码、错误类型与关闭保活时一致。

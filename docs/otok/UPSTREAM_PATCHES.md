@@ -5,7 +5,7 @@
 同步上游起冲突时，先以官方代码为准解决冲突，再按本表逐条把钩子补回去。
 
 - 用 `git grep -n "otok" -- ':!docs' ':!*otok*'` 可以快速核对钩子是否都在。
-- 基线：v0.2.29（`b0d971761`，即 tag 本身）。
+- 基线：v0.2.30（`bbdd6de93`，即 tag 本身）。
 
 ## 后端
 
@@ -21,7 +21,7 @@
 | `backend/internal/handler/handler.go` | `Handlers` 结构体末尾 | `Otok *OtokHandlers` | 挂载 fork handler |
 | `backend/internal/handler/wire.go` | `ProvideSystemHandler` | `admin.NewSystemHandler(newOtokUpdateGuard(updateService), lockService)` | 禁用在线更新和回滚 |
 | 同上 | `ProvideHandlers` 参数末尾和返回值 | 新增 `otokHandlers *OtokHandlers` 参数与 `Otok: otokHandlers` 字段 | wire 注入 |
-| `backend/internal/handler/gateway_handler.go` | `Messages`，Anthropic 分支 `for {` 主循环之前 | `defer otokStartClaudeKeepalive(c, reqStream)()` | Claude 请求等上游超过 45 秒后先回 200 并定期写心跳，防止 Cloudflare 约 120 秒断开：非流式写空白（断开后上游照扣费），流式在拿到上游响应头之前写 SSE `event: ping`（否则客户端收到 524）。心跳不计入 `Size()` / `Written()`，失败切换等上游判断不变；实现在 `handler/otok_claude_nonstream_keepalive.go`、`handler/otok_claude_stream_keepalive.go` |
+| `backend/internal/handler/gateway_handler.go` | `Messages`，Anthropic 分支 `for {` 主循环之前 | `defer otokStartClaudeKeepalive(c, reqStream)()` | Claude 请求等上游超过 45 秒后先回 200 并定期写心跳，防止 Cloudflare 约 120 秒断开：非流式写空白（断开后上游照扣费、用户拿不到结果），流式在拿到上游响应头之前写 SSE `event: ping`（否则客户端收到 524）。心跳不计入 `Size()` / `Written()`，失败切换等上游判断不变。v0.2.30 上游在同一函数里加了 `prepareNonStreamDisconnectDrain`（非流式断开后继续等上游并记账），两者互不影响：它不改 `c.Request.Context()` 的取消语义，心跳仍在客户端断开时停止；实现在 `handler/otok_claude_nonstream_keepalive.go`、`handler/otok_claude_stream_keepalive.go` |
 | `backend/internal/service/openai_gateway_forward.go` | `Forward` 的 HTTP 错误处理，`invalidEncryptedContentError :=` 的 `\|\|` 条件里 | 加一行 `otokIsInvalidEncryptedContextError(upstreamCode, upstreamMsg) \|\|` | 中转上游用 `encrypted_context_invalid` 或笼统的 `invalid_request` 报告加密上下文失效时，同样走上游的「剥掉密文、同号重试一次并记入失效列表」；实现在 `service/otok_encrypted_context.go` |
 | `backend/internal/repository/channel_monitor_v2_repo.go` | `GetConfig` 扫描完成之后、`UpdateConfig` 序列化 `platforms` 之后 | 各加一行 `cfg.GroupIDs = otokLiveChannelMonitorV2GroupIDs(ctx, r.db, cfg.GroupIDs)` | 读写渠道监控 V2 配置时剔除已删除分组：上游删分组不清理 `group_ids`，设置面板又只列现存分组，残留的 id 取消不掉，已删除分组的卡片会一直留在渠道状态页（管理员视角）。勾选的分组全被删光时保留原值（空列表 = 全部分组）；实现在 `repository/otok_channel_monitor_v2.go` |
 | `backend/internal/service/channel_monitor_v2_error_taxonomy.go` | `ClassifyChannelMonitorV2Error`，上游 `quota_or_balance` 判断之后、`account_pool_unavailable` 之前 | 3 行：`if otokChannelMonitorV2ClientQuota(text) { return "quota_or_balance" }` | 本站拦下的用户 / key 额度用完（429）归为 `quota_or_balance`，不再落到「429 → `rate_or_capacity`」被算进分组可用率。这个函数用于后台错误明细，与下一条的聚合 SQL 保持一致；实现在 `service/otok_channel_monitor_v2.go` |
