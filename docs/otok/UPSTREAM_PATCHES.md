@@ -5,7 +5,7 @@
 同步上游起冲突时，先以官方代码为准解决冲突，再按本表逐条把钩子补回去。
 
 - 用 `git grep -n "otok" -- ':!docs' ':!*otok*'` 可以快速核对钩子是否都在。
-- 基线：v0.2.30（`bbdd6de93`，即 tag 本身）。
+- 基线：v0.2.31（`eb78a3370`，即 tag 本身）。
 
 ## 后端
 
@@ -28,10 +28,9 @@
 | `backend/internal/repository/channel_monitor_v2_aggregation.go` | `channelMonitorV2ErrorAggregationSQL` 的 `classified` CASE，上游 `quota_or_balance` 一行之后 | 1 行：`` ` + otokChannelMonitorV2ClientQuotaCaseSQL + ` -- otok ``（在原始字符串里拼接，标记用 SQL 注释） | 同上，作用于每分钟聚合写入的 `channel_monitor_v2_error_metrics_1m`。必须在 `WHEN status_code = 429` 之前，单测 `TestOtokChannelMonitorV2ClientQuotaHookInAggregationSQL` 校验；实现在 `repository/otok_channel_monitor_v2.go` |
 | `backend/internal/server/router.go` | `registerRoutes`，`RegisterPaymentRoutes` 之后 | `routes.RegisterOtokRoutes(...)` | 注册 fork 接口（USDT、联系我们、降智检测） |
 | `backend/cmd/server/wire.go` | `wire.Build` | 加入 `service.OtokProviderSet`、`handler.OtokProviderSet` | wire 注入 |
-| 同上 | `provideCleanup` 参数末尾 | `otokUSDT *service.OtokUSDTService` | 优雅停机 |
-| 同上 | `provideCleanup` 参数末尾 | `otokQuality *service.OtokQualityService` | 降智检测调度优雅停机 |
-| 同上 | `provideCleanup` 的并行清理步骤 | `{"OtokUSDTService", ...Stop()}`、`{"OtokQualityService", ...Stop()}` | 优雅停机 |
-| `backend/cmd/server/wire_gen_test.go` | `provideCleanup` 的按位置调用 | 末尾补 `nil, // otokUSDT`、`nil, // otokQuality` | 适配新增参数 |
+| 同上 | `provideAppLifecycle` 参数末尾 | `otokUSDT *service.OtokUSDTService`、`otokQuality *service.OtokQualityService`（各 1 行） | 优雅停机。v0.2.31 上游把清理逻辑从 `provideCleanup` 搬到了 `provideAppLifecycle`（wire 实际注入的是它），钩子随之搬过来 |
+| 同上 | `provideAppLifecycle` 的 `backgroundSteps` 末尾 | `{"OtokUSDTService", ...Stop()}`、`{"OtokQualityService", ...Stop()}` | 优雅停机。放在 `backgroundSteps`（旧 worker 一开始排空就停），不放 `requestSupportSteps`（等在途请求结束才停）：两者都是定时任务，热重载时新旧 worker 并存，旧的要立刻让出。USDT 监听另有单例 leader 锁兜底 |
+| 同上 | `provideCleanup` 里调用 `provideAppLifecycle` 的实参末尾 | `nil, nil, // otok` | `provideCleanup` 现在只是给 `wire_gen_test.go` 用的兼容包装，签名保持上游原样，fork 服务传 nil，这样测试文件不用改 |
 | `backend/cmd/server/wire_gen.go` | 生成文件 | `cd backend/cmd/server && ~/go/bin/wire` 重新生成 | 不要手改 |
 
 经核验以下上游文件**无需修改**：`payment/types.go`、`load_balancer.go`、`payment_fulfillment.go`、`payment_order_lifecycle.go`、`payment_config_limits.go`、`payment_config_service.go`、`update_service.go`。fork 通过 `init()`（`otok_usdt_register.go`）向上游的以下几张表追加 `otok_usdt` 条目，它们是 map，上游改名或改结构时需要跟着调整：
@@ -72,12 +71,13 @@
 | 同上 | import 区末尾 | `import { OtokContactMenuItem, OtokContactIcon, OtokQualityIcon, otokQualityMenuFlag } from '@/otok/sidebar'` | — |
 | 同上 | 管理员「我的账户」区、普通用户区的 `router-link` 循环之后（各 1 行） | `<OtokContactMenuItem />` | 「联系我们」入口，未配置时不渲染 |
 | 同上 | `adminNavItems`，「公告」之后 | `{ path: '/admin/otok/contact', ... }` | 后台「联系方式」配置页入口。不要挪到 security-audit 与 redeem 之间（`integrationSurface.spec.ts` 对那一段做源码切片断言） |
-| 同上 | `buildSelfNavItems`，「渠道状态」（`/monitor`）之后 | `{ path: '/otok/quality', ..., icon: OtokQualityIcon, featureFlag: otokQualityMenuFlag }` | 用户侧「降智检测」入口，普通用户菜单和管理员「我的账户」区都会出现。`otokQualityMenuFlag` 取值时自己触发一次 `/api/v1/otok/quality/items` 请求并缓存结果，没有可见条目（或还没加载完）时返回 `false`，菜单不显示 |
-| 同上 | `adminNavItems`，「渠道管理」children 里「渠道监控」之后 | `{ path: '/admin/otok/quality', ..., icon: OtokQualityIcon }` | 后台「降智检测」配置页入口。不挂 `flagChannelMonitor`：新方案与渠道监控无关 |
+| 同上 | `buildSelfNavItems`，`...channelNavItems(),`（可用渠道 + 渠道状态，v0.2.31 上游抽成了函数）之后 | `{ path: '/otok/quality', ..., icon: OtokQualityIcon, featureFlag: otokQualityMenuFlag }` | 用户侧「降智检测」入口，普通用户菜单和管理员「我的账户」区都会出现。`otokQualityMenuFlag` 取值时自己触发一次 `/api/v1/otok/quality/items` 请求并缓存结果，没有可见条目（或还没加载完）时返回 `false`，菜单不显示 |
+| 同上 | `adminNavItems`，「渠道管理」children 里「渠道监控」（v0.2.31 起是变量 `monitor,`）之后 | `{ path: '/admin/otok/quality', ..., icon: OtokQualityIcon }` | 后台「降智检测」配置页入口。不挂 `flagChannelMonitor`：新方案与渠道监控无关 |
 | `frontend/src/i18n/locales/zh/index.ts`、`en/index.ts` | import 与 `export default` | `export default otokMergeLocale({ ...上游原样... }, otok)`（**改写了 2 行**） | 深合并 fork 文案。上游是浅展开，直接 `...otok` 会整块覆盖 `payment` 等对象 |
 | `frontend/src/views/user/ChannelStatusView.vue` | V2 分支与 import | `<ChannelStatusV2View v-else />` 换成 `<OtokChannelStatusCardsView v-else />`，import 同步替换（**改写了上游 2 行**） | V2 模式下用户侧「渠道状态」改用 otok 卡片页。上游 `ChannelStatusV2View.vue` 本身未改动，还原这 2 行即可恢复 |
 | `frontend/src/views/ModelPlazaView.vue` | import | `ModelPlazaContent` 的 import 改指向 `@/components/otok/modelPlaza/OtokModelPlazaContent.vue`（**改写了上游 1 行**） | 模型广场改为按平台展示（props 与上游组件相同，模板不用改）。上游 `components/modelPlaza/` 本身未改动，还原这 1 行即可恢复 |
 | `frontend/src/views/user/__tests__/ChannelStatusView.mode.spec.ts` | V2 视图的 mock | mock 目标改为 `../otok/OtokChannelStatusCardsView.vue` | 适配上面的钩子 |
+| `frontend/src/components/layout/__tests__/AppSidebar.channels.spec.ts` | `VersionBadge.vue` 的 mock 之后 | 1 行 `vi.mock('@/otok/sidebar', ...)`，把 fork 出口换成空组件、`otokQualityMenuFlag` 恒为 `false` | v0.2.31 上游新增的测试，挂载整个 `AppSidebar` 并把 `vue-i18n` mock 成只有 `useI18n`；fork 出口会经 `@/api/otok/*` 引入真实 API client（`createI18n`），不 mock 掉整个文件加载失败 |
 
 说明：上游的 `components/admin/payment/AdminOrderDetail.vue` 当前没有被任何页面使用（后台订单详情是 `AdminOrdersView.vue` 内联的弹窗），所以没有改它。上游以后如果改用这个组件，需要把 `OtokUsdtOrderInfo` 移过去。
 
