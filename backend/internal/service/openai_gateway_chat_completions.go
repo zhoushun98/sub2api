@@ -535,6 +535,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		return nil, handleErr
 	}
 
+	otokCompatPartialPricing(c, result, handleErr, responsesBody, responsesReq.Reasoning) // otok
 	// Propagate ServiceTier and ReasoningEffort to result for billing.
 	// 计费 tier 优先采用上游回显值；上游未回显时回退到最终出站 body（经过
 	// fast policy filter/force 之后）里的 tier，policy filter 删掉字段后不再
@@ -780,12 +781,13 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 
 	finalResponse, usage, acc, priorModels, terminalEventType, terminalRawPayload, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai chat_completions buffered", requestID)
 	if err != nil {
-		return nil, s.newOpenAICompatBufferedReadFailoverError(c, account, resp, requestID, err)
+		err = s.newOpenAICompatBufferedReadFailoverError(c, account, resp, requestID, err)                                        // otok
+		return otokCompatBufferedPartial(c, resp, usage, priorModels, originalModel, billingModel, upstreamModel, startTime, err) // otok
 	}
 
 	if finalResponse == nil {
 		writeChatCompletionsError(c, http.StatusBadGateway, "api_error", "Upstream stream ended without a terminal response event")
-		return nil, fmt.Errorf("upstream stream ended without terminal event")
+		return otokCompatBufferedPartial(c, resp, usage, priorModels, originalModel, billingModel, upstreamModel, startTime, fmt.Errorf("upstream stream ended without terminal event")) // otok
 	}
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
@@ -1047,10 +1049,10 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		if isTerminalEvent {
 			terminalEventType = strings.TrimSpace(event.Type)
 			if event.Usage != nil {
-				usage = copyOpenAIUsageFromResponsesUsage(event.Usage)
+				otokCompatTerminalUsage(c, &usage, event.Usage) // otok
 			}
 			if event.Response != nil && event.Response.Usage != nil {
-				usage = copyOpenAIUsageFromResponsesUsage(event.Response.Usage)
+				otokCompatTerminalUsage(c, &usage, event.Response.Usage) // otok
 			}
 		}
 		if strings.TrimSpace(event.Type) == "response.incomplete" {

@@ -475,6 +475,7 @@ func setOpsSelectedAccount(c *gin.Context, accountID int64, platform ...string) 
 	service.ClearActualOpenAIUpstreamEndpoint(c)
 	service.SetOpsLocalErrorType(c, "", "")
 	c.Set(opsAccountIDKey, accountID)
+	otokBindBillingAccount(c, accountID) // otok
 	if c.Request != nil {
 		ctx := context.WithValue(c.Request.Context(), ctxkey.AccountID, accountID)
 		if len(platform) > 0 {

@@ -537,6 +537,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			} else {
 				result, err = h.geminiCompatService.Forward(requestCtx, c, account, body)
 			}
+			nonStreamDrain.noteForward(account, result, err) // otok
 			if accountReleaseFunc != nil {
 				accountReleaseFunc()
 			}
@@ -587,6 +588,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					forwardFailedFields = append(forwardFailedFields, zap.Int64p("proxy_id", account.ProxyID))
 				}
 				reqLog.Error("gateway.forward_failed", forwardFailedFields...)
+				h.otokSubmitGeminiPartial(c, result, apiKey, account, subscription, pricingAt, channelMapping, reqModel, body, fs, parsedReq) // otok
 				return
 			}
 
@@ -2914,6 +2916,9 @@ func (h *GatewayHandler) maybeLogCompatibilityFallbackMetrics(reqLog *zap.Logger
 }
 
 func (h *GatewayHandler) submitUsageRecordTask(parent context.Context, task service.UsageRecordTask) {
+	if otokSubmitMandatory(parent, task, h.submitMandatoryUsageRecordTask) { // otok
+		return // otok
+	} // otok
 	if task == nil {
 		return
 	}

@@ -165,6 +165,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 
 	usage := &OpenAIUsage{}
 	imageCounter := newOpenAIImageOutputCounter()
+	var otokIdentity otokResponsesIdentity // otok
 	responseID := ""
 	var firstOutputScanGuard atomic.Bool
 	firstOutputScanGuard.Store(stageFirstOutput)
@@ -409,7 +410,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		if sawTerminalEvent && !sawFailedEvent {
 			s.clearOpenAIProxyStreamDisconnect(account)
 		}
-		if !sawTerminalEvent && !openAIStreamClientOutputStarted(c, clientOutputStarted) && !eventShouldFlush {
+		if !sawTerminalEvent && !openAIStreamClientOutputStarted(c, clientOutputStarted) && !eventShouldFlush && !otokIdentity.gone(ctx, c, clientDisconnected, usage) { // otok
 			return resultWithUsage(), s.newOpenAIStreamFailoverError(
 				c,
 				account,
@@ -424,7 +425,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			if openAIStreamClientOutputStarted(c, clientOutputStarted) && !clientDisconnected {
 				s.recordOpenAIProxyStreamDisconnect(account, errors.New("stream ended before terminal event"), upstreamRequestID)
 			}
-			return resultWithUsage(), fmt.Errorf("stream usage incomplete: missing terminal event")
+			return resultWithUsage(), otokIdentity.interrupted(fmt.Errorf("stream usage incomplete: missing terminal event"), clientDisconnected, sawFailedEvent) // otok
 		}
 		if sawFailedEvent {
 			if failedRequestScoped {
@@ -483,14 +484,14 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			if eventShouldFlush {
 				flushPending("Client disconnected during canceled stream flush, returning collected usage")
 			}
-			return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", scanErr), true
+			return resultWithUsage(), otokIdentity.interrupted(fmt.Errorf("stream usage incomplete: %w", scanErr), clientDisconnected, sawFailedEvent), true // otok
 		}
 		if errors.Is(scanErr, bufio.ErrTooLong) {
 			logger.LegacyPrintf("service.openai_gateway", "SSE line too long: account=%d max_size=%d error=%v", account.ID, maxLineSize, scanErr)
 			sendErrorEvent("response_too_large", "Upstream response exceeded the size limit")
 			return resultWithUsage(), scanErr, true
 		}
-		if !openAIStreamClientOutputStarted(c, clientOutputStarted) && !eventShouldFlush {
+		if !openAIStreamClientOutputStarted(c, clientOutputStarted) && !eventShouldFlush && !otokIdentity.gone(ctx, c, clientDisconnected, usage) { // otok
 			msg := "OpenAI stream disconnected before completion"
 			if errText := strings.TrimSpace(scanErr.Error()); errText != "" {
 				msg += ": " + errText
@@ -504,12 +505,12 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		}
 		// 客户端已断开时，上游出错仅影响体验，不影响计费；返回已收集 usage
 		if clientDisconnected {
-			return resultWithUsage(), fmt.Errorf("stream usage incomplete after disconnect: %w", scanErr), true
+			return resultWithUsage(), otokIdentity.interrupted(fmt.Errorf("stream usage incomplete after disconnect: %w", scanErr), clientDisconnected, sawFailedEvent), true // otok
 		}
 		s.recordOpenAIProxyStreamDisconnect(account, scanErr, upstreamRequestID)
 		code, message := classifyOpenAIUpstreamStreamReadError(scanErr)
 		sendErrorEvent(code, message)
-		return resultWithUsage(), fmt.Errorf("stream read error: %w", scanErr), true
+		return resultWithUsage(), otokIdentity.interrupted(fmt.Errorf("stream read error: %w", scanErr), clientDisconnected, sawFailedEvent), true // otok
 	}
 	// Upstream keepalive events bypass the first-output stage the same way the
 	// comment keepalive does: Codex resets its stream idle timer only on parsed
@@ -572,6 +573,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				suppressCurrentEvent = true
 			}
 			observer.ObserveOpenAI(dataBytes, eventType)
+			otokIdentity.observe(ctx, dataBytes) // otok
 			// 初始上游 data 的 type 只解析一次：原始值保持终止事件的精确匹配，规范化值供后续分支复用。
 			if openAIStreamEventIsTerminalWithType(data, eventType) {
 				sawTerminalEvent = true
@@ -1037,8 +1039,8 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				_ = resp.Body.Close()
 				return finalizeStream()
 			}
-			if clientDisconnected {
-				return resultWithUsage(), fmt.Errorf("stream usage incomplete after timeout")
+			if clientDisconnected || otokIdentity.gone(ctx, c, clientDisconnected, usage) { // otok
+				return resultWithUsage(), otokIdentity.interrupted(fmt.Errorf("stream usage incomplete after timeout"), clientDisconnected, sawFailedEvent) // otok
 			}
 			logger.LegacyPrintf("service.openai_gateway", "Stream data interval timeout: account=%d model=%s interval=%s", account.ID, originalModel, streamInterval)
 			// 处理流超时，可能标记账户为临时不可调度或错误状态
@@ -1070,7 +1072,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				}
 			}
 			sendErrorEvent("stream_timeout", "Upstream response stream timed out")
-			return resultWithUsage(), fmt.Errorf("stream data interval timeout")
+			return resultWithUsage(), otokIdentity.interrupted(fmt.Errorf("stream data interval timeout"), clientDisconnected, sawFailedEvent) // otok
 
 		case <-firstOutputCh:
 			if firstOutputProgressObserved {
@@ -1361,6 +1363,9 @@ func (s *OpenAIGatewayService) parseSSEUsageBytesWithType(data []byte, eventType
 	if !bytes.Contains(data, []byte(`"usage"`)) {
 		return
 	}
+	if otokResponsesHeartbeat(effectiveOpenAISSEEventType(data, eventType)) { // otok
+		return // otok
+	} // otok
 	parsedUsage, ok := extractOpenAIUsageFromJSONBytes(data)
 	if !ok {
 		return
@@ -1859,9 +1864,9 @@ func openAICacheCreationTTLTokensFromUsage(value gjson.Result, aggregate int) (i
 }
 
 func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, originalModel, mappedModel string) (*openaiNonStreamingResult, error) {
-	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
+	body, err := s.otokReadResponsesBody(resp.Body, c) // otok
 	if err != nil {
-		return nil, err
+		return s.otokPartialBuffered(c, body, err), err // otok
 	}
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
@@ -2028,7 +2033,7 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 	usage := s.parseSSEUsageFromBody(bodyText)
 	if ok {
 		if parsedUsage, parsed := extractOpenAIUsageFromJSONBytes(finalResponse); parsed {
-			*usage = parsedUsage
+			otokMergeResponsesFinalUsage(c, usage, parsedUsage) // otok
 		}
 		// When the terminal event has an empty output array, reconstruct
 		// output from accumulated delta events so the client gets full content.

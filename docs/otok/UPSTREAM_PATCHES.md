@@ -39,6 +39,35 @@
 - `providerSensitiveConfigFields`
 - `providerPendingOrderProtectedConfigFields`
 
+### 断开计量与结算
+
+下表路径相对于 `backend/internal/`。合并时按函数和调用位置复核，策略开关、并发控制、帧校验与测试放在同目录的 `otok_*.go`。启动默认只观察，放量方法见 [README](README.md#断开后的计量和续读)。
+
+| 上游文件 | 恢复钩子的位置及用途 |
+| --- | --- |
+| `server/routes/gateway.go` | `RegisterGatewayRoutes` 包装原入口中间件，传入并发槽 TTL，按入口冻结策略。 |
+| `handler/ops_error_logger.go`、`handler/gateway_helper.go` | `setOpsSelectedAccount` 登记本次用户和账号，`wrapReleaseOnDone` 仅对已取得的名额使用续读生命周期。 |
+| `pkg/httputil/upstream_drain.go`、`repository/http_upstream.go`、`service/plugin_runtime.go` | `NewUpstreamAttemptContext` 在解析原预算后绑定尝试，`doUpstreamRequest` 登记实际出站类型与响应追踪摘要，插件 `roundTrip` 也安装取消计时。 |
+| `handler/openai_gateway_handler.go` | `usageRecordContext`、`wrapUsageRecordTaskContext` 携带追踪、登记提交与放弃。`submitUsageRecordTask` 保护断开和部分计量任务。Responses、Messages 出错不标成功。ResponsesWebSocket 在尝试开始和每轮 AfterTurn 处理可计费中断、轮次 ID 和强制提交。 |
+| `handler/openai_chat_completions.go`、`handler/openai_images.go` | 有结果又有错误时保留计量，调度器不登记为成功。 |
+| `handler/gateway_handler.go` | `Messages` 的 Gemini 分支登记转发结果、提交可验证的部分用量。普通任务入口按需要改用强制提交。 |
+| `service/gateway_usage_billing.go`、`service/openai_gateway_usage.go` | `applyUsageBilling` 在 Apply 返回后记录回执，`writeUsageLogBestEffort` 标记最终写失败。通用和 OpenAI 计价失败时补追踪。 |
+| `service/openai_gateway_forward.go`、`service/openai_gateway_grok.go` | `Forward`、`forwardGrokResponses` 出错时保留最终有效快照，沿用正常结果构造，跳过成功绑定，交还原错误。 |
+| `service/openai_gateway_passthrough.go`、`service/openai_gateway_response_handling.go` | 普通与透传各自的流式读取、非流式读取、SSE 聚合、首次写失败、错误返回和绑定分支。区分中断与明确失败，拒绝跨响应 ID 部分计量，限制错误体解析，跳过心跳。 |
+| `service/openai_gateway_chat_completions.go`、`service/openai_gateway_messages.go` | 兼容转发层保留计价字段，聚合读错或缺终帧交回部分结果，流式终帧处理独立推理。 |
+| `service/openai_gateway_cc_pipeline.go`、`service/openai_gateway_chat_completions_raw.go` | `scanCCStream`、`streamRawChatCompletions` 监测零用量覆盖与含正文的进度帧。 |
+| `service/openai_gateway_chat_completions_anthropic_native.go`、`service/openai_gateway_responses_anthropic_native.go`、`service/openai_gateway_messages_anthropic_native.go` | 原生 Anthropic 兼容聚合在读空闲中断时保留用量，Messages 非流式缺少专属策略时接入有界等待。 |
+| `service/gateway_forward_as_chat_completions.go`、`service/gateway_forward_as_responses.go`、`service/gateway_upstream_response.go` | 两个 Claude 桥按客户端流式标记选时限，`handleStreamingResponse` 在 EOF 或读错时检查缺尾部分隔符的完整计量。 |
+| `service/antigravity_gateway_retry.go`、`service/antigravity_gateway_upstream.go`、`service/gateway_bedrock.go` | 初发、SmartRetry、单账号重试、直接转发与 Bedrock 的真正推理请求绑定原始客户端取消信号。 |
+| `service/antigravity_gateway_claude.go`、`service/antigravity_gateway_compat.go`、`service/antigravity_gateway_streaming.go` | `Forward`、`consumeAntigravityCompatResponse`、`streamGeminiSSEAsClaude` 中断时带回可用计量和原始错误。 |
+| `service/gemini_messages_compat_service.go`、`service/gemini_chat_completions_compat_service.go`、`service/gemini_interactions_service.go` | Forward、ForwardNative 与兼容入口安装临时 writer、转发和还原。流式读错、JSON 和 SSE 聚合、信号判定、图片数、Responses 终帧分别按可验证用量收尾。 |
+| `handler/gemini_v1beta_handler.go`、`handler/gemini_interactions_handler.go` | `GeminiV1BetaModels` 和 `GeminiV1BetaInteractions` 的最终非重试错误上交有效计量。 |
+| `handler/gateway_web_search.go`、`service/openai_alpha_search.go`、`service/gateway_systemone.go`、`service/gateway_service.go` | 记录独立搜索选中的账号。两个 Alpha Search 请求构造器、`ForwardSystemOne`、`DoGrokNativeResponsesJSON` 仅解绑已准入的上游请求。 |
+| `service/openai_ws_forwarder_ingress.go`、`service/openai_ws_http_bridge.go` | 原生 WS 轮次和 HTTP 桥的读写边界分别安装单轮时限、响应 ID、错误分类及部分快照，保留外部控制取消。 |
+| `service/openai_ws_v2/passthrough_relay.go`、`service/openai_ws_v2_passthrough_adapter.go` | RelayOptions、RelayResult 和 relayState 交接本轮状态。Relay 及上下游读写循环跟踪轮次、退出和等待。适配器将未完成轮次交回 AfterTurn。 |
+| `handler/grok_media.go`、`handler/seedance.go` | 创建结果不明时停止重放，短时独立处理绑定、待计费、领取。下载失败验证完成证据。创建时冻结分时计价策略，状态查询和后台任务共用领取逻辑。 |
+| `service/grok_media.go`、`service/seedance.go`、`service/openai_gateway_service.go` | 待计费缓存加可选创建时刻标记，下载失败保留已核实结果，Seedance 创建与查询用限时策略，OpenAIForwardResult 携带任务定价时刻。 |
+
 ## CI
 
 | 文件 | 位置 | 改动 | 目的 |

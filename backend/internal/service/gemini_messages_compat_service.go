@@ -722,6 +722,8 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 	// checkedPolicy 是循环内对当前 resp 的错误策略检查结果，未检查时为 nil。
 	var checkedPolicy *ErrorPolicyResult
 	signatureRetryStage := 0
+	otokCall := otokBeginGeminiForward(ctx, c, true) // otok
+	defer otokCall.close()                           // otok
 	maxAttempts := s.geminiMaxAttemptsPerAccount()
 	// 签名降级重发不占用同号重试次数：每进入一个降级阶段，循环上限随之顺延一次。
 	for attempt := 1; attempt <= maxAttempts+signatureRetryStage; attempt++ {
@@ -742,7 +744,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		}
 		requestIDHeader = idHeader
 
-		resp, err = s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
+		resp, err = otokCall.send(s.httpUpstream, upstreamReq, proxyURL, account) // otok
 		if err != nil {
 			return nil, s.handleUpstreamTransportError(ctx, c, account, err)
 		}
@@ -1034,9 +1036,10 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		} else {
 			streamRes, err = s.handleStreamingResponse(c, resp, startTime, originalModel)
 		}
-		if err != nil {
+		if err != nil && streamRes == nil { // otok
 			return nil, err
 		}
+		otokCall.readErr = err // otok
 		usage = streamRes.usage
 		firstTokenMs = streamRes.firstTokenMs
 		clientDisconnect = streamRes.clientDisconnect
@@ -1045,7 +1048,8 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		if useUpstreamStream {
 			collected, usageObj, err := collectGeminiSSE(s.cfg, resp.Body, true)
 			if err != nil {
-				return nil, s.writeClaudeError(c, http.StatusBadGateway, "upstream_error", "Failed to read upstream stream")
+				partial := otokCall.bufferedPartial(usageObj, err, resp, requestID, originalModel, mappedModel, "", account, startTime, extractGeminiReasoningEffortFromBody(geminiReq)) // otok
+				return partial, errors.Join(s.writeClaudeError(c, http.StatusBadGateway, "upstream_error", "Failed to read upstream stream"), err)                                       // otok
 			}
 			collectedBytes, _ := json.Marshal(collected)
 			upstreamResponseModelObserverFromContext(c).ObserveGemini(collectedBytes)
@@ -1059,7 +1063,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		} else {
 			usage, err = s.handleNonStreamingResponse(c, resp, originalModel, renderWithAntigravity)
 			if err != nil {
-				return nil, err
+				return otokCall.bufferedPartial(usage, err, resp, requestID, originalModel, mappedModel, "", account, startTime, extractGeminiReasoningEffortFromBody(geminiReq)), err // otok
 			}
 		}
 	}
@@ -1072,8 +1076,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 	if clientDisconnect && !streamFinished {
 		imageCount = 0
 	}
-
-	return &ForwardResult{
+	return otokCall.result(&ForwardResult{ // otok
 		RequestID:                     requestID,
 		UpstreamHeaders:               resp.Header,
 		Usage:                         *usage,
@@ -1092,7 +1095,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		ImageSize:                     imageSize,
 		ImageInputSize:                imageInputSize,
 		UpstreamPriceMultiplier:       VertexUpstreamPriceMultiplier(account, mappedModel, ""),
-	}, nil
+	}, false) // otok
 }
 
 func isGeminiSignatureRelatedError(respBody []byte) bool {
@@ -1286,6 +1289,8 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 	var resp *http.Response
 	// checkedPolicy 是循环内对当前 resp 的错误策略检查结果，未检查时为 nil。
 	var checkedPolicy *ErrorPolicyResult
+	otokCall := otokBeginGeminiForward(ctx, c, action != "countTokens") // otok
+	defer otokCall.close()                                              // otok
 	maxAttempts := s.geminiMaxAttemptsPerAccount()
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		checkedPolicy = nil
@@ -1305,7 +1310,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		}
 		requestIDHeader = idHeader
 
-		resp, err = s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
+		resp, err = otokCall.send(s.httpUpstream, upstreamReq, proxyURL, account) // otok
 		if err != nil {
 			transportErr := s.handleUpstreamTransportError(ctx, c, account, err)
 			// countTokens 不因上游链路故障而失败：本地估算兜底，不换号。
@@ -1569,9 +1574,10 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 
 	if stream {
 		streamRes, err := s.handleNativeStreamingResponse(c, resp, startTime, isOAuth, account, requestID)
-		if err != nil {
+		if err != nil && streamRes == nil { // otok
 			return nil, err
 		}
+		otokCall.readErr = err // otok
 		usage = streamRes.usage
 		firstTokenMs = streamRes.firstTokenMs
 		clientDisconnect = streamRes.clientDisconnect
@@ -1585,7 +1591,8 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 				}
 			})
 			if err != nil {
-				return nil, s.writeGoogleError(c, http.StatusBadGateway, "Failed to read upstream stream")
+				partial := otokCall.bufferedPartial(usageObj, err, resp, requestID, originalModel, mappedModel, cachedContentLocation, account, startTime, extractGeminiReasoningEffortFromBody(body)) // otok
+				return partial, errors.Join(s.writeGoogleError(c, http.StatusBadGateway, "Failed to read upstream stream"), err)                                                                       // otok
 			}
 			s.finalizeGeminiSSESignal(c, account, false, requestID, best, stats.dataEvents > 0, stats.fallback)
 			b, _ := json.Marshal(collected)
@@ -1596,7 +1603,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		} else {
 			usageResp, err := s.handleNativeNonStreamingResponse(c, resp, isOAuth, account, requestID)
 			if err != nil {
-				return nil, err
+				return otokCall.bufferedPartial(usageResp, err, resp, requestID, originalModel, mappedModel, cachedContentLocation, account, startTime, extractGeminiReasoningEffortFromBody(body)), err // otok
 			}
 			usage = usageResp
 		}
@@ -1614,8 +1621,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 	if clientDisconnect && !streamFinished {
 		imageCount = observedGeminiImageOutputs(c)
 	}
-
-	return &ForwardResult{
+	return otokCall.result(&ForwardResult{ // otok
 		RequestID:                     requestID,
 		UpstreamHeaders:               resp.Header,
 		Usage:                         *usage,
@@ -1634,7 +1640,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		ImageSize:                     imageSize,
 		ImageInputSize:                imageInputSize,
 		UpstreamPriceMultiplier:       VertexUpstreamPriceMultiplier(account, mappedModel, cachedContentLocation),
-	}, nil
+	}, true) // otok
 }
 
 // checkErrorPolicyInLoop 在重试循环内对上游错误响应检查错误策略，resp 已重建可直接使用。
@@ -2164,7 +2170,7 @@ type geminiStreamResult struct {
 func (s *GeminiMessagesCompatService) handleNonStreamingResponse(c *gin.Context, resp *http.Response, originalModel string, renderWithAntigravity bool) (*ClaudeUsage, error) {
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return nil, s.writeClaudeError(c, http.StatusBadGateway, "upstream_error", "Failed to read upstream response")
+		return otokGeminiJSONUsage(body, false), errors.Join(s.writeClaudeError(c, http.StatusBadGateway, "upstream_error", "Failed to read upstream response"), err) // otok
 	}
 
 	unwrappedBody, err := unwrapGeminiResponse(body)
@@ -2177,6 +2183,7 @@ func (s *GeminiMessagesCompatService) handleNonStreamingResponse(c *gin.Context,
 	}
 	observer.ObserveGemini(unwrappedBody)
 	observeGeminiImageOutputs(c, unwrappedBody)
+	otokGeminiObserveFailure(c, otokGeminiFailure(unwrappedBody)) // otok
 
 	if renderWithAntigravity {
 		claudeResp, _, err := antigravity.TransformGeminiToClaudeWithOptions(unwrappedBody, originalModel, geminiVertexResponseOptions)
@@ -2206,6 +2213,7 @@ func (s *GeminiMessagesCompatService) handleNonStreamingResponse(c *gin.Context,
 // 计费所需的用量（含图片输出 token）、图片张数与结束标记，按 handleStreamingResponse 的口径逐行取自上游。
 func (s *GeminiMessagesCompatService) handleStreamingResponseWithAntigravity(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string) (*geminiStreamResult, error) {
 	var counters geminiUsageCounters
+	failed := false // otok
 	var usage *ClaudeUsage
 	finished := false
 	observeLine := func(line string) {
@@ -2227,6 +2235,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponseWithAntigravity(c *
 		}
 		observer.ObserveGemini(unwrappedBytes)
 		observeGeminiImageOutputs(c, unwrappedBytes)
+		failed = failed || otokGeminiObserveFailure(c, otokGeminiFailure(unwrappedBytes)) // otok
 		if u := counters.observe(unwrappedBytes); u != nil {
 			usage = u
 		}
@@ -2237,10 +2246,13 @@ func (s *GeminiMessagesCompatService) handleStreamingResponseWithAntigravity(c *
 
 	streamRes, err := streamGeminiSSEAsClaude(c, resp, startTime, originalModel, s.cfg, observeLine, geminiVertexResponseOptions)
 	if err != nil {
+		if otokGeminiPartialAllowed(c, usage, err, failed) { // otok
+			return otokGeminiVertexPartial(usage, finished, streamRes), err // otok
+		} // otok
 		return nil, err
 	}
 	// 与 handleStreamingResponse 一致：客户端断开前没有可计费输出时按读取失败返回，不记零用量。
-	if streamRes.clientDisconnect && !usage.hasObservedTokens() && observedGeminiImageOutputs(c) == 0 {
+	if streamRes.clientDisconnect && (failed || !usage.hasObservedTokens() && observedGeminiImageOutputs(c) == 0) { // otok
 		return nil, fmt.Errorf("stream read error: %w", context.Canceled)
 	}
 	if usage == nil {
@@ -2290,6 +2302,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 	var counters geminiUsageCounters
 	var usage ClaudeUsage
 	finishReason := ""
+	failed := false // otok
 	sawToolUse := false
 
 	nextBlockIndex := 0
@@ -2308,7 +2321,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 	for {
 		line, err := reader.ReadLineString()
 		if err != nil && !errors.Is(err, io.EOF) {
-			if geminiStreamAbortedWithBillableOutput(c, err, &usage) {
+			if !failed && geminiStreamAbortedWithBillableOutput(c, err, &usage) { // otok
 				logger.LegacyPrintf("service.gemini_messages_compat", "[GeminiAPI] Client disconnected during messages stream, billing collected usage: %v", err)
 				return &geminiStreamResult{
 					usage:            &usage,
@@ -2317,6 +2330,9 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 					finished:         finishReason != "",
 				}, nil
 			}
+			if otokGeminiPartialAllowed(c, &usage, err, failed) { // otok
+				return &geminiStreamResult{usage: &usage, firstTokenMs: firstTokenMs}, fmt.Errorf("stream read error: %w", err) // otok
+			} // otok
 			return nil, fmt.Errorf("stream read error: %w", err)
 		}
 
@@ -2354,8 +2370,9 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 			finishReason = fr
 		}
 		grounding.Observe(geminiResp)
+		failed = failed || otokGeminiObserveFailure(c, otokGeminiFailure(unwrappedBytes)) // otok
 
-		parts := extractGeminiParts(geminiResp)
+		parts := otokGeminiOutputParts(c, geminiResp) // otok
 		for _, part := range parts {
 			if text, ok := part["text"].(string); ok && isGeminiThoughtPart(part) {
 				delta := seenThought.next(text)
@@ -2695,10 +2712,11 @@ func collectGeminiSSEObserved(cfg *config.Config, body io.Reader, isOAuth bool, 
 	var counters geminiUsageCounters
 	usage := &ClaudeUsage{}
 	stats := geminiSSECollectStats{fallback: &geminiSSEFallbackBody{}}
+	failed := false // otok
 
 	for {
 		line, err := reader.ReadLineString()
-		if len(line) > 0 {
+		if len(line) > 0 && (err == nil || errors.Is(err, io.EOF)) { // otok
 			trimmed := strings.TrimRight(line, "\r\n")
 			if !strings.HasPrefix(trimmed, "data:") {
 				if stats.dataEvents == 0 {
@@ -2732,6 +2750,7 @@ func collectGeminiSSEObserved(cfg *config.Config, body io.Reader, isOAuth bool, 
 					}
 					if parsed != nil {
 						last = parsed
+						failed = failed || otokGeminiFailure(rawBytes) // otok
 						grounding.Observe(parsed)
 						if u := counters.observe(rawBytes); u != nil {
 							usage = u
@@ -2754,6 +2773,9 @@ func collectGeminiSSEObserved(cfg *config.Config, body io.Reader, isOAuth bool, 
 			break
 		}
 		if err != nil {
+			if !failed && usage.hasObservedTokens() { // otok
+				return nil, usage, stats, err // otok
+			} // otok
 			return nil, nil, stats, err
 		}
 	}
@@ -2951,9 +2973,9 @@ func (s *GeminiMessagesCompatService) handleNativeNonStreamingResponse(c *gin.Co
 		logger.LegacyPrintf("service.gemini_messages_compat", "[GeminiAPI] ========================================")
 	}
 
-	respBody, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
+	respBody, err := otokReadGeminiJSON(resp.Body, s.cfg, c) // otok
 	if err != nil {
-		return nil, err
+		return otokGeminiJSONUsage(respBody, false), err // otok
 	}
 
 	if isOAuth {
@@ -2969,6 +2991,7 @@ func (s *GeminiMessagesCompatService) handleNativeNonStreamingResponse(c *gin.Co
 	observer.ObserveGemini(respBody)
 	observeGeminiImageOutputs(c, respBody)
 	if sig, ok := detectGeminiResponseSignalInBody(respBody); ok {
+		otokGeminiObserveFailure(c, true) // otok
 		s.markGeminiResponseSignal(c, account, sig, false, upstreamRequestID)
 	} else if isGeminiEmptyResponseBody(respBody) {
 		s.markGeminiEmptyResponse(c, account, false, upstreamRequestID)
@@ -3100,7 +3123,10 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 			break
 		}
 		if err != nil {
-			if !geminiStreamAbortedWithBillableOutput(c, err, usage) {
+			if best.Kind != geminiSignalNone || !geminiStreamAbortedWithBillableOutput(c, err, usage) { // otok
+				if otokGeminiPartialAllowed(c, usage, err, best.Kind != geminiSignalNone) { // otok
+					return &geminiNativeStreamResult{usage: usage, firstTokenMs: firstTokenMs}, err // otok
+				} // otok
 				return nil, err
 			}
 			clientDisconnect = true
@@ -3110,6 +3136,7 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 	}
 
 	s.finalizeGeminiSSESignal(c, account, true, upstreamRequestID, best, sawDataEvent, fallback)
+	otokGeminiObserveFailure(c, best.Kind != geminiSignalNone) // otok
 
 	return &geminiNativeStreamResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnect, finished: finished}, nil
 }
@@ -3272,7 +3299,7 @@ func (c *geminiUsageCounters) observe(data []byte) *ClaudeUsage {
 	if usage.Type == gjson.Null {
 		usage = gjson.GetBytes(data, "usage_metadata")
 	}
-	if !usage.IsObject() {
+	if !usage.IsObject() || !gjson.ValidBytes(data) { // otok
 		return nil
 	}
 	prompt := geminiUsageField(usage, "promptTokenCount", "prompt_token_count")

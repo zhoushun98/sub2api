@@ -207,6 +207,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 	stateCtx := withGrokTeamRateLimitModel(ctx, upstreamModel)
 	s.updateGrokUsageFromResponse(stateCtx, account, resp.Header, resp.StatusCode)
 
+	var partial otokResponsesPartial // otok
 	var usage *OpenAIUsage
 	var firstTokenMs *int
 	responseID := ""
@@ -223,7 +224,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 			resp.Body = newGrokResponsesClientToolStreamBody(resp.Body, clientToolMapping, maxLineSize, s.cfg)
 		}
 		streamResult, err := s.handleStreamingResponse(ctx, resp, c, account, startTime, originalModel, upstreamModel)
-		if err != nil {
+		if err != nil && !partial.retain(ctx, c, err, streamResult) { // otok
 			return nil, err
 		}
 		usage = streamResult.usage
@@ -234,7 +235,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		imageOutputSizes = streamResult.imageOutputSizes
 	} else {
 		nonStreamResult, err := s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, upstreamModel)
-		if err != nil {
+		if err != nil && !partial.retain(ctx, c, err, nonStreamResult) { // otok
 			return nil, err
 		}
 		usage = nonStreamResult.usage
@@ -273,7 +274,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		result.ImageCount = imageCount
 		result.ImageOutputSizes = imageOutputSizes
 	}
-	return result, nil
+	return partial.finish(result) // otok
 }
 
 func isGrokInvalidEncryptedContentResponse(statusCode int, body []byte) bool {

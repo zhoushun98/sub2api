@@ -102,7 +102,7 @@ func (s *GatewayService) ForwardSystemOne(ctx context.Context, c *gin.Context, a
 			return nil, fmt.Errorf("apply System One account model mapping: %w", err)
 		}
 	}
-	req, err := typesafe.NewSystemOneRequest(ctx, baseURL, key, body)
+	req, err := typesafe.NewSystemOneRequest(OtokBillableUpstreamContext(ctx), baseURL, key, body) // otok
 	if err != nil {
 		return nil, err
 	}

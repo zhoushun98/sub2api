@@ -322,6 +322,7 @@ func (h *GatewayHandler) GeminiV1BetaInteractions(c *gin.Context) {
 			}
 			failoverClientGone(c)
 			reqLog.Error("gemini.interactions.forward_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+			h.otokSubmitGeminiPartial(c, result, apiKey, account, subscription, pricingAt, channelMapping, reqModel, body, fs, nil) // otok
 			return
 		}
 

@@ -1175,7 +1175,7 @@ func streamGeminiSSEAsClaude(c *gin.Context, resp *http.Response, startTime time
 					return &antigravityStreamResult{usage: convertUsage(nil), firstTokenMs: firstTokenMs}, ev.err
 				}
 				sendErrorEvent("stream_read_error")
-				return nil, fmt.Errorf("stream read error: %w", ev.err)
+				return &antigravityStreamResult{usage: finishUsage(), firstTokenMs: firstTokenMs}, fmt.Errorf("stream read error: %w", ev.err) // otok
 			}
 
 			lastDataAt = time.Now()
@@ -1202,7 +1202,7 @@ func streamGeminiSSEAsClaude(c *gin.Context, resp *http.Response, startTime time
 			}
 			logger.LegacyPrintf("service.antigravity_gateway", "Stream data interval timeout (antigravity)")
 			sendErrorEvent("stream_timeout")
-			return &antigravityStreamResult{usage: convertUsage(nil), firstTokenMs: firstTokenMs}, fmt.Errorf("stream data interval timeout")
+			return &antigravityStreamResult{usage: finishUsage(), firstTokenMs: firstTokenMs}, fmt.Errorf("stream data interval timeout") // otok
 
 		case <-keepaliveCh:
 			if cw.Disconnected() {

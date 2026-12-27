@@ -107,7 +107,7 @@ func (s *OpenAIGatewayService) ForwardSeedance(ctx context.Context, c *gin.Conte
 		return nil, fmt.Errorf("seedance account missing api_key")
 	}
 	started := time.Now()
-	req, err := http.NewRequestWithContext(ctx, method, target, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(otokVideoSeedanceContext(ctx, endpoint), method, target, bytes.NewReader(body)) // otok
 	if err != nil {
 		return nil, err
 	}

@@ -191,6 +191,8 @@ func (s *GeminiMessagesCompatService) ForwardInteractions(
 
 	var resp *http.Response
 	var checkedPolicy *ErrorPolicyResult
+	otokCall := otokBeginGeminiForward(ctx, c, true) // otok
+	defer otokCall.close()                           // otok
 	finalErrorHandled := false
 	maxAttempts := s.geminiMaxAttemptsPerAccount()
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
@@ -207,7 +209,7 @@ func (s *GeminiMessagesCompatService) ForwardInteractions(
 		}
 		requestIDHeader = idHeader
 
-		resp, err = s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
+		resp, err = otokCall.send(s.httpUpstream, upstreamReq, proxyURL, account) // otok
 		if err != nil {
 			return nil, "", s.handleUpstreamTransportError(ctx, c, account, err)
 		}
@@ -341,9 +343,10 @@ func (s *GeminiMessagesCompatService) ForwardInteractions(
 
 	if stream && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
 		streamRes, err := s.handleInteractionsStreamingResponse(c, resp, startTime, account, requestID)
-		if err != nil {
+		if err != nil && streamRes == nil { // otok
 			return nil, "", err
 		}
+		otokCall.readErr = err // otok
 		usage = streamRes.usage
 		firstTokenMs = streamRes.firstTokenMs
 		clientDisconnect = streamRes.clientDisconnect
@@ -354,7 +357,7 @@ func (s *GeminiMessagesCompatService) ForwardInteractions(
 	} else {
 		usageResp, respBody, failed, err := s.handleInteractionsNonStreamingResponse(c, resp, account, requestID)
 		if err != nil {
-			return nil, "", err
+			return otokCall.bufferedPartial(usageResp, err, resp, requestID, originalModel, mappedModel, "", account, startTime, extractGeminiReasoningEffortFromBody(body)), "", err // otok
 		}
 		usage = usageResp
 		interactionFailed = failed
@@ -375,8 +378,7 @@ func (s *GeminiMessagesCompatService) ForwardInteractions(
 	if imageCount == 0 && !interactionFailed && (!clientDisconnect || streamFinished) && !hasExplicitTextOnlyInteractionOutput(terminalPayload, usage) {
 		imageCount = resolveGeminiImageCount(c, originalModel, mappedModel)
 	}
-
-	return &ForwardResult{
+	return otokCall.interactionResult(&ForwardResult{ // otok
 		RequestID:                     requestID,
 		UpstreamHeaders:               resp.Header,
 		Usage:                         *usage,
@@ -394,7 +396,7 @@ func (s *GeminiMessagesCompatService) ForwardInteractions(
 		ImageSize:                     imageSize,
 		ImageInputSize:                imageInputSize,
 		UpstreamPriceMultiplier:       VertexUpstreamPriceMultiplier(account, mappedModel, ""),
-	}, interactionID, nil
+	}, interactionID, interactionFailed) // otok
 }
 
 func (s *GeminiMessagesCompatService) handleInteractionsNonStreamingResponse(
@@ -403,9 +405,9 @@ func (s *GeminiMessagesCompatService) handleInteractionsNonStreamingResponse(
 	account *Account,
 	upstreamRequestID string,
 ) (*ClaudeUsage, []byte, bool, error) {
-	respBody, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
+	respBody, err := otokReadGeminiJSON(resp.Body, s.cfg, c) // otok
 	if err != nil {
-		return nil, nil, false, err
+		return otokGeminiJSONUsage(respBody, true), nil, false, err // otok
 	}
 
 	observeInteractionMetadata(c, respBody)
@@ -544,7 +546,10 @@ func (s *GeminiMessagesCompatService) handleInteractionsStreamingResponse(
 			break
 		}
 		if err != nil {
-			if !geminiStreamAbortedWithBillableOutput(c, err, usage) {
+			if failed || !geminiStreamAbortedWithBillableOutput(c, err, usage) { // otok
+				if otokGeminiPartialAllowed(c, usage, err, failed) { // otok
+					return &geminiInteractionsStreamResult{usage: usage, firstTokenMs: firstTokenMs}, err // otok
+				} // otok
 				return nil, err
 			}
 			clientDisconnect = true

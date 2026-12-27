@@ -207,7 +207,7 @@ func (s *OpenAIGatewayService) handleCCBufferedFromNativeAnthropic(
 			zap.Duration("interval", streamInterval),
 		)
 		writeChatCompletionsError(c, http.StatusBadGateway, "server_error", "Upstream stream data interval timeout")
-		return nil, fmt.Errorf("stream data interval timeout")
+		return otokCompatAnthropicPartial(c, resp, &usage, originalModel, billingModel, upstreamModel, reasoningEffort, startTime, fmt.Errorf("stream data interval timeout")) // otok
 	}
 
 	for {

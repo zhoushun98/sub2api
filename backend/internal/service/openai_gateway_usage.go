@@ -376,6 +376,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		pricingAt,
 	)
 	if err != nil {
+		otokPricingFailed(ctx) // otok
 		if !isUsagePricingUnavailableError(err) {
 			return err
 		}

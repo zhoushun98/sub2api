@@ -410,6 +410,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		service.SetOpsLatencyMs(c, service.OpsResponseLatencyMsKey, responseLatencyMs)
 
 		if err != nil {
+			h.otokVideoContentFailure(c, reqLog, apiKey, subject, subscription, account, endpoint, requestID, result) // otok
 			var validationErr *service.GrokMediaInputValidationError
 			if errors.As(err, &validationErr) {
 				h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", validationErr.Error())
@@ -435,7 +436,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 					h.handleFailoverExhausted(c, failoverErr, false)
 					return
 				}
-				if endpoint.IsVideoLookupRequest() {
+				if endpoint.IsVideoLookupRequest() || otokVideoAmbiguousCreate(requestCtx, endpoint, failoverErr.StatusCode, subject.UserID, apiKey.ID) { // otok
 					h.handleFailoverExhausted(c, failoverErr, false)
 					return
 				}
@@ -492,6 +493,8 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		}
 
 		h.gatewayService.ReportOpenAIAccountScheduleResult(account, grokMediaScheduleModel(account, routingModel, result), true, nil)
+		requestCtx, finishVideo := otokVideoBillingContext(requestCtx, endpoint) // otok
+		defer finishVideo()                                                      // otok
 		if isGrokVideoCreateEndpoint(endpoint) && strings.TrimSpace(result.ResponseID) != "" {
 			if err := h.gatewayService.BindGrokMediaVideoRequestAccount(
 				requestCtx, apiKey.GroupID, result.ResponseID, subject.UserID, apiKey.ID, account.ID,
@@ -506,6 +509,8 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 			// model/duration/resolution so status can still price if upstream omits them.
 			// Retry once: missing pending causes silent underpricing (status omits resolution).
 			pending := service.GrokVideoPendingBilling{
+				OtokUseCreatedAt: otokVideoReconcileEnabled(requestCtx), // otok
+
 				Model:                requestModel,
 				BillingModel:         firstNonEmptyString(result.BillingModel, requestModel),
 				UpstreamModel:        result.UpstreamModel,
@@ -531,6 +536,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 					)
 				}
 			}
+			h.otokWatchVideo(requestCtx, apiKey, account, subscription, result.ResponseID, pending.CreatedAt) // otok
 		}
 		// Status poll OR content download can observe official done+video.url.
 		// Both paths share the same claim key so the customer is charged once.
@@ -715,6 +721,7 @@ func prepareGrokVideoCompletionBilling(
 	// Bill on discovery (status/content), not after further client polls; duration
 	// must not be only the single discovery hop (~hundreds of ms).
 	if pending != nil {
+		merged.OtokVideoPricingAt = otokVideoPricingAt(pending) // otok
 		if e2e := service.GrokVideoE2EDuration(pending.CreatedAt, time.Now()); e2e > 0 {
 			merged.Duration = e2e
 		}
@@ -780,6 +787,7 @@ func recordGrokMediaUsage(
 	h.submitMandatoryUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 		if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
 			Result:             result,
+			PricingAt:          result.OtokVideoPricingAt, // otok
 			APIKey:             apiKey,
 			User:               apiKey.User,
 			Account:            account,

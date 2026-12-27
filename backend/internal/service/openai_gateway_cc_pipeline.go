@@ -357,7 +357,7 @@ func (s *OpenAIGatewayService) scanCCStream(
 		MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, []byte(payload), requestID)
 
 		if u := extractCCStreamUsage(payload); u != nil {
-			st.Usage = *u
+			otokMergeResponsesFinalUsage(c, &st.Usage, *u) // otok
 		}
 
 		var chunk apicompat.ChatCompletionsChunk

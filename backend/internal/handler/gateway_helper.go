@@ -193,7 +193,7 @@ func wrapReleaseOnDone(ctx context.Context, releaseFunc func()) func() {
 	releaseOnce := func() {
 		once.Do(releaseFunc)
 	}
-	stop := context.AfterFunc(ctx, releaseOnce)
+	stop := context.AfterFunc(service.OtokSlotContext(ctx), releaseOnce) // otok
 
 	return func() {
 		_ = stop()

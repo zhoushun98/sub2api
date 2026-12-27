@@ -140,6 +140,9 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 	var resp *http.Response
 	// checkedPolicy 是循环内对当前 resp 的错误策略检查结果，未检查时为 nil。
 	var checkedPolicy *ErrorPolicyResult
+	otokCall := otokBeginGeminiForward(ctx, c, true) // otok
+	defer otokCall.close()                           // otok
+	otokCall.beginCompatImages()                     // otok
 	maxAttempts := s.geminiMaxAttemptsPerAccount()
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		upstreamReq, idHeader, err := buildReq(ctx)
@@ -154,7 +157,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 		}
 		requestIDHeader = idHeader
 
-		resp, err = s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
+		resp, err = otokCall.send(s.httpUpstream, upstreamReq, proxyURL, account) // otok
 		if err != nil {
 			return nil, s.handleUpstreamTransportError(ctx, c, account, err)
 		}
@@ -271,9 +274,10 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 	streamFinished := false
 	if clientStream {
 		streamRes, err := s.handleOpenAIStreamingResponseFromGemini(ctx, c, resp, startTime, originalModel, account.Type == AccountTypeOAuth, opts)
-		if err != nil {
+		if err != nil && streamRes == nil { // otok
 			return nil, err
 		}
+		otokCall.readErr = err // otok
 		usage = streamRes.usage
 		firstTokenMs = streamRes.firstTokenMs
 		clientDisconnect = streamRes.clientDisconnect
@@ -281,7 +285,8 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 	} else if useUpstreamStream {
 		collected, usageObj, err := collectGeminiSSE(s.cfg, resp.Body, account.Type == AccountTypeOAuth)
 		if err != nil {
-			return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadGateway, "upstream_error", "Failed to read upstream stream")
+			partial := otokCall.bufferedPartial(usageObj, err, resp, requestID, originalModel, mappedModel, "", account, startTime, reasoningEffort)                // otok
+			return partial, errors.Join(s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadGateway, "upstream_error", "Failed to read upstream stream"), err) // otok
 		}
 		collectedBytes, _ := json.Marshal(collected)
 		responsesResp, usageObj2, err := geminiResponseToResponses(collected, originalModel, collectedBytes, usageObj)
@@ -299,7 +304,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 	} else {
 		usageResp, err := s.handleOpenAINonStreamingResponseFromGemini(ctx, c, resp, originalModel, account.Type == AccountTypeOAuth, opts)
 		if err != nil {
-			return nil, err
+			return otokCall.bufferedPartial(usageResp, err, resp, requestID, originalModel, mappedModel, "", account, startTime, reasoningEffort), err // otok
 		}
 		usage = usageResp
 	}
@@ -318,8 +323,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 	if clientDisconnect && !streamFinished {
 		imageCount = 0
 	}
-
-	return &ForwardResult{
+	return otokCall.result(&ForwardResult{ // otok
 		RequestID:        requestID,
 		UpstreamHeaders:  resp.Header,
 		Usage:            *usage,
@@ -336,7 +340,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 		ClientDisconnect: clientDisconnect,
 
 		UpstreamPriceMultiplier: VertexUpstreamPriceMultiplier(account, mappedModel, ""),
-	}, nil
+	}, false) // otok
 }
 
 func (s *GeminiMessagesCompatService) buildGeminiChatCompletionsUpstreamRequestFunc(
@@ -490,9 +494,9 @@ func (s *GeminiMessagesCompatService) handleOpenAINonStreamingResponseFromGemini
 	isOAuth bool,
 	opts geminiOpenAIForwardOptions,
 ) (*ClaudeUsage, error) {
-	respBody, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
+	respBody, err := otokReadGeminiJSON(resp.Body, s.cfg, c) // otok
 	if err != nil {
-		return nil, err
+		return otokGeminiJSONUsage(respBody, false), err // otok
 	}
 	if isOAuth {
 		if unwrappedBody, uwErr := unwrapGeminiResponse(respBody); uwErr == nil {
@@ -501,6 +505,8 @@ func (s *GeminiMessagesCompatService) handleOpenAINonStreamingResponseFromGemini
 	}
 
 	var geminiResp map[string]any
+	otokGeminiObserveFailure(c, otokGeminiFailure(respBody)) // otok
+	otokObserveGeminiCompatImages(c, respBody)               // otok
 	if err := json.Unmarshal(respBody, &geminiResp); err != nil {
 		return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
 	}
@@ -591,6 +597,7 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 
 	var counters geminiUsageCounters
 	var usage ClaudeUsage
+	failed := false // otok
 	var firstTokenMs *int
 	firstChunk := true
 	finishReason := ""
@@ -614,6 +621,9 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 	}
 
 	emitResponsesEvents := func(responsesEvents []apicompat.ResponsesStreamEvent) bool {
+		if otokGeminiWriterGone(c) { // otok
+			return false // otok
+		} // otok
 		for _, resEvt := range responsesEvents {
 			if opts.protocol == geminiOpenAIProtocolResponses {
 				payload, err := json.Marshal(resEvt)
@@ -714,7 +724,7 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 	reader := newBoundedSSELineReader(resp.Body, s.cfg)
 	for {
 		line, err := reader.ReadLineString()
-		if len(line) > 0 {
+		if len(line) > 0 && (err == nil || errors.Is(err, io.EOF)) { // otok
 			trimmed := strings.TrimRight(line, "\r\n")
 			if strings.HasPrefix(trimmed, "data:") {
 				payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
@@ -740,8 +750,10 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 						if u := counters.observe(rawBytes); u != nil {
 							usage = *u
 						}
+						failed = failed || otokGeminiObserveFailure(c, otokGeminiFailure(rawBytes)) // otok
+						otokObserveGeminiCompatImages(c, rawBytes)                                  // otok
 
-						for _, part := range extractGeminiParts(geminiResp) {
+						for _, part := range otokGeminiOutputParts(c, geminiResp) { // otok
 							if text, ok := part["text"].(string); ok && isGeminiThoughtPart(part) {
 								delta := seenThought.next(text)
 								if delta == "" {
@@ -875,15 +887,19 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 			break
 		}
 		if err != nil {
-			if geminiStreamAbortedWithBillableOutput(c, err, &usage) {
+			if !failed && geminiStreamAbortedWithBillableOutput(c, err, &usage) { // otok
 				logger.LegacyPrintf("service.gemini_messages_compat", "[GeminiAPI] Client disconnected during chat completions stream, billing collected usage: %v", err)
 				clientDisconnect = true
 				return streamResult(), nil
 			}
+			if otokGeminiPartialAllowed(c, &usage, err, failed) { // otok
+				return streamResult(), fmt.Errorf("stream read error: %w", err) // otok
+			} // otok
 			return nil, fmt.Errorf("stream read error: %w", err)
 		}
 	}
 
+	otokGeminiFinalizeResponses(c, opts.protocol == geminiOpenAIProtocolResponses && finishReason != "" && !failed) // otok
 	groundingInfo := grounding.Build()
 	if groundingInfo != nil {
 		if annotations := geminiGroundingToResponsesAnnotations(groundingInfo, seenText.seen.String()); len(annotations) > 0 {

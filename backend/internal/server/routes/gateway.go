@@ -51,7 +51,7 @@ func RegisterGatewayRoutes(
 	}
 	clientRequestID := middleware.ClientRequestID()
 	opsErrorLogger := handler.OpsErrorLoggerMiddleware(opsService)
-	endpointNorm := handler.InboundEndpointMiddleware()
+	endpointNorm := handler.OtokInboundEndpointMiddleware(cfg.Gateway.ConcurrencySlotTTLMinutes) // otok
 	var videoReadEnabled func(context.Context, *service.APIKey) bool
 	if h != nil && h.OpenAIGateway != nil {
 		videoReadEnabled = h.OpenAIGateway.IsVideoReadBridgeEnabledForAPIKey

@@ -813,6 +813,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 			// 转发层已写出错误响应；客户端断开时转发层不写，响应未提交则标记 499。
 			failoverClientGone(c)
 			reqLog.Error("gemini.forward_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+			h.otokSubmitGeminiPartial(c, result, apiKey, account, subscription, pricingAt, channelMapping, reqModel, body, fs, nil) // otok
 			return
 		}
 

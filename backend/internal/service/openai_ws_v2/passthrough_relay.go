@@ -34,6 +34,7 @@ type Usage struct {
 }
 
 type RelayResult struct {
+	OtokInterrupted       *RelayTurnResult // otok
 	RequestModel          string
 	ResponseModel         string
 	ResponseModelConflict bool
@@ -71,6 +72,7 @@ type RelayExit struct {
 }
 
 type RelayOptions struct {
+	OtokTrackTurns                  bool // otok
 	WriteTimeout                    time.Duration
 	IdleTimeout                     time.Duration
 	UpstreamDrainTimeout            time.Duration
@@ -104,6 +106,7 @@ type RelayTraceEvent struct {
 }
 
 type relayState struct {
+	otokRelayState          // otok
 	usage                   Usage
 	turnUsage               Usage
 	turnWroteDownstream     atomic.Bool
@@ -186,6 +189,7 @@ func Relay(
 	}
 	startAt := nowFn()
 	state := &relayState{requestModel: result.RequestModel, isFirstTokenEvent: options.IsFirstTokenEvent}
+	state.otokConfigure(options) // otok
 	if isClientResponseCreateFrame(firstMessageType, firstClientMessage) {
 		firstTurnStartedAt := options.FirstTurnStartedAt
 		if firstTurnStartedAt.IsZero() {
@@ -354,9 +358,9 @@ func Relay(
 	hasSecondExit := false
 
 	// 客户端断开后尽力继续读取上游短窗口，捕获延迟 usage/terminal 事件用于计费。
-	if firstExit.stage == "read_client" && firstExit.graceful {
+	if state.otokCanDrain(ctx, firstExit) { // otok
 		dropDownstreamWrites.Store(true)
-		secondExit, hasSecondExit = waitRelayExit(exitCh, drainTimeout)
+		secondExit, hasSecondExit = state.otokWaitDrain(ctx, exitCh, drainTimeout) // otok
 	} else {
 		relayCancel()
 		_ = upstreamConn.Close()
@@ -383,6 +387,7 @@ func Relay(
 	<-upstreamDone
 
 	emitTurnComplete(options.OnTurnComplete, state, finalizePendingBareError(state, nowFn()))
+	result.OtokInterrupted = state.otokInterrupted(nowFn()) // otok
 	enrichResult(&result, state, nowFn().Sub(startAt))
 	result.ClientToUpstreamFrames = clientToUpstreamFrames.Load()
 	result.UpstreamToClientFrames = upstreamToClientFrames.Load()
@@ -613,6 +618,7 @@ func runUpstreamToClient(
 			if isTerminalEvent(strings.TrimSpace(gjson.GetBytes(payload, "type").String())) {
 				state.consumePendingTurnStartedAt()
 				openAIWSRelayDiscardActiveTurnTiming(state)
+				state.otokOpaqueFinish() // otok
 			}
 		}
 		emitTurnComplete(onTurnComplete, state, observedEvent)
@@ -654,6 +660,9 @@ func runUpstreamToClient(
 				WroteDownstream: wroteDownstream,
 				Error:           writeErr.Error(),
 			})
+			if state.otokWriteFailed(dropDownstreamWrites, exitCh, writeErr, wroteDownstream) { // otok
+				continue
+			}
 			exitCh <- relayExitSignal{stage: "write_client", err: writeErr, wroteDownstream: wroteDownstream}
 			return
 		}
@@ -770,6 +779,9 @@ func observeUpstreamMessage(
 	if responseID == "" && isTerminalEvent(eventType) {
 		responseID = strings.TrimSpace(values[3].String())
 	}
+	if !state.otokAccept(eventType, &responseID) { // otok
+		return observedUpstreamEvent{}
+	}
 	now := nowFn()
 
 	if state.firstTokenMs == nil && state.startsFirstToken(eventType, message) {
@@ -853,6 +865,7 @@ func finalizeObservedRelayTerminal(state *relayState, observed observedUpstreamE
 	if state == nil || strings.TrimSpace(observed.eventType) == "" {
 		return observedUpstreamEvent{}
 	}
+	state.otokFinish() // otok
 	observed.usage = finalizeRelayTurnUsage(state)
 	observed.terminal = true
 	responseID := strings.TrimSpace(observed.responseID)
@@ -889,7 +902,7 @@ func emitTurnComplete(
 		return
 	}
 	responseID := strings.TrimSpace(observed.responseID)
-	if responseID == "" && strings.TrimSpace(observed.eventType) != "error" {
+	if responseID == "" && strings.TrimSpace(observed.eventType) != "error" && (state == nil || !state.track) { // otok
 		return
 	}
 	requestModel := ""
@@ -1009,6 +1022,7 @@ func (s *relayState) setPendingTurnStartedAt(startedAt time.Time) {
 	}
 	startedAtCopy := startedAt
 	s.pendingTurnStart.Store(&startedAtCopy)
+	s.otokBegin() // otok
 }
 
 func (s *relayState) consumePendingTurnStartedAt() time.Time {

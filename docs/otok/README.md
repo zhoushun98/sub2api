@@ -32,12 +32,12 @@
   - 环境变量：`OTOK_QUALITY_DISABLED=1` 关闭本实例的调度。旧的 `OTOK_PELICAN_DISABLED`、`OTOK_PELICAN_BASE_URL` 不再读取。
   - 旧数据：旧方案的表 `otok_pelican_rounds` / `otok_pelican_runs`（迁移 `otok_0003`，已发布不能删）、settings 里的 `otok_pelican` / `otok_pelican_probe_user_id`、内部用户 `pelican-probe@otok.internal` 及其 `otok-pelican-*` key 都没有自动清理，留着是为了能回滚到 0.2.25-otok.1。确认不回滚后手工清理（先备份）：先在后台禁用这个用户和它的 key（专属倍率 0.0001，留着有风险；走后台才能即时生效），再删两条 settings、DROP 两张旧表。回滚到旧版时，旧总开关若还开着，约 1 分钟后会恢复旧的定时测试。
   - 代码在 `service/otok_quality_*.go`、`handler/otok_quality_handler.go`、`migrations/otok_0006_quality.sql`、`frontend/src/otok/quality.ts`、`api/otok/quality.ts`、`components/otok/quality/`、`views/user/otok/OtokQualityView.vue`、`views/admin/otok/OtokQualitySettingsView.vue`。设计稿见 [specs/2026-11-26-quality-check-design.md](specs/2026-11-26-quality-check-design.md)。
-- **Claude 非流式保活**：otokapi.com 前面的 Cloudflare 在源站约 125 秒没有任何响应时会断开（客户端收到 524）。非流式请求要等上游生成完才有响应，长输出经常超时；v0.2.29 及之前断开后网关不记账、不扣用户费，但上游照样跑完并向我们扣费。
-  - v0.2.30 起上游自己补上了记账：Anthropic 网关的非流式请求（Messages / Chat Completions / Responses）在客户端断开后继续等上游跑完并照常记账、扣用户费（`gateway.non_stream_client_disconnect_timeout`，默认 1800 秒，`0` 恢复断开即取消；等待期间一直占着用户和账号的并发名额）。保活和它不冲突：`c.Request.Context()` 仍随客户端断开而取消，心跳在断开时就停。保活现在的作用是让用户拿得到结果，而不是防漏记。
+- **Claude 非流式保活**。最初用于 Cloudflare 橙云时期约 125 秒无响应就断开的场景。当前使用灰云，仍可缓解客户端及中间代理的空闲超时。
+  - v0.2.30 起 Gateway 的非流式入口有断开等待策略（`gateway.non_stream_client_disconnect_timeout` 默认 1800 秒，`0` 关闭）。实际是否生效取决于上游协议及传输。客户端断开时停止心跳。各路径的具体处理见下文。
   - 做法：`/v1/messages` 的非流式请求等上游超过 45 秒后，先回 200 头，再每 45 秒写一个空白（JSON 允许前导空白），最终正文仍是一份完整 JSON。45 秒内完成的请求完全不受影响；流式请求见下一条。
   - 心跳字节不计入 `Size()` / `Written()`，handler 里「已写出内容则不再切换账号」等上游判断照常工作，心跳期间上游失败仍会切换账号。
   - 代价：心跳开始后状态码固定为 200，之后的错误以 200 + 错误 JSON 返回（与上游生图 JSON 保活的取舍相同）；同时按非流式带内错误标记给 ops，错误日志里的状态码、错误类型与关闭保活时一致。
-  - 只覆盖 Anthropic 平台分组的 `/v1/messages`。OpenAI 的非流式请求同样会在约 125 秒被断开，但 OpenAI 转发的上游请求不随客户端断开而取消（`detachUpstreamContext`）：断开后网关最多再等 `gateway.stream_data_interval_timeout`（默认 180 秒）读完上游响应，照常记账、扣用户费用，超过这个时限才取消上游请求。所以我们一般不会被多扣，但用户付了费却拿不到结果；目前没给 OpenAI 入口接保活。
+  - 此保活只覆盖 Anthropic 平台分组的 `/v1/messages`。普通 OpenAI 非流式没有这段心跳。上游是否能返回最终计量还受响应头、读空闲及断开总预算限制。
   - 环境变量：`OTOK_CLAUDE_NONSTREAM_KEEPALIVE_SECONDS` 调整间隔（5～90 秒，默认 45），设为 `0` 关闭。
   - 代码在 `handler/otok_claude_nonstream_keepalive.go`，钩子在 `gateway_handler.go` 的 `Messages`。
 - **Claude 流式保活（等上游响应头阶段）**：上游自带的流式心跳只在等并发槽时和上游开始回流之后生效；从发出上游请求到收到响应头之间网关不写任何字节，上游排队或卡住超过约 120 秒时 Cloudflare 直接给客户端回 524（nginx 记 499、`rt≈125`、`resp_bytes=0`）。2026-11-13 一天约 100 条，主要是 ZY-Claude满分，这类请求不记账、不扣用户费。
@@ -61,6 +61,46 @@
 - **GHCR 自动构建镜像**：`.github/workflows/otok-image.yml`。
 
 本文是二开规范，目标是**改动集中、冲突可控，能够长期跟进官方上游**。所有对上游文件的改动都登记在 [UPSTREAM_PATCHES.md](UPSTREAM_PATCHES.md)。
+
+## 断开后的计量和续读
+
+**默认先观察。** 网关以请求为单位冻结开关，复用原有的渠道价、用户倍率、账务事务与去重键。HTTP 按一次逻辑请求，WebSocket 按一轮，视频按原任务 ID 结算。读取错误仍交给原调用方处理。新增路径只在有可验证的实际用量或已完成媒体时进入原计费入口。未得到量、只有心跳、截断的 JSON、归属不明或可换号的失败不拿来估扣。风控仍走原专用逻辑。历史差额不自动追扣。
+
+| 路径 | 放量后生效的处理 |
+| --- | --- |
+| OpenAI 原生、自动透传、Grok Responses | 首写失败且客户端已离开时保留本次计量。读错、缺终帧、超时可带有效结果和原错误一起返回。避免绑定成功会话。非流式聚合对明确全零终帧记录矛盾，沿用原终帧值。 |
+| Chat、Messages、Responses 兼容桥 | 聚合中断带回已观测的用量，包含原生 Anthropic 兼容路径。独立推理量只在总量能佐证时并入输出。原始 Chat 含正文的进度用量不单独视作正常结束。 |
+| Claude、Bedrock、Antigravity | Claude 转换入口按下游是否流式选预算。完整且事件类型匹配的末行计量可在缺末尾空行时保留。Bedrock 和 Antigravity 的模型请求接入有时限的续读。 |
+| Gemini 原生、Interactions、Messages、Chat、Responses | 已派发的请求在下游写错后停止继续写，保留上游报告的文本计量。明确失败、计数预检和未交付的图片不按新增逻辑计费。 |
+| Alpha Search、独立 Grok 搜索、System One、OAuth 插件 | 将限时取消接到上游调用。向量继续使用原有策略。上游没返回计量时不根据耗时推算。 |
+| WebSocket 原生、HTTP 桥、透明透传 | 限定当前轮，断写时最多等 180 秒且受已有读超时及控制信号约束。传输中断才可带回该轮部分用量。无上游 ID 时只给计费副本生成连接内的轮次 ID。 |
+| Grok 视频、Seedance | 任务归属、待计费和领取操作用独立的 4 秒窗口。创建结果不明时停止盲目换号。只有确认完成且能核实归属的任务才允许新增结算。图片生成、语音、Live、显式缓存和批图保留专用计量。 |
+
+### 放量与回退
+
+环境变量由后端进程读取。当前没有新增后台设置表，生产更改容器环境变量需按发版步骤重建应用，先排空在途请求与计费队列。未改数据库结构。
+
+| 环境变量 | 网关默认 | 作用 |
+| --- | --- | --- |
+| `OTOK_BILLING_ROLLOUT_PERCENT` | `0` | 取请求追踪 ID 稳定分桶，取值 0 到 100。未设置、非法或 0 都不启用新增部分计费及续读。 |
+| `OTOK_BILLING_ACCOUNT_IDS` | 空 | 逗号分隔的上游账号 ID，空表示不限。按实际选中账号判断。 |
+| `OTOK_BILLING_ENDPOINTS` | 空 | 逗号分隔的归一化入口，如 `/v1/responses,/v1/chat/completions`。Gemini 原生填 `/v1beta/models`。 |
+| `OTOK_BILLING_AUDIT_ENABLED` | `1` | 控制公共计费追踪日志，独立于放量比例。 |
+| `OTOK_PARTIAL_USAGE_ENABLED` | `1` | 仅对放量范围内请求启用新增的部分用量处理。设 0 回到原有结算规则。 |
+| `OTOK_DRAIN_ENABLED` | `1` | 仅对放量范围内请求启用新增续读、槽位保护和断开后重试限制。设 0 保留上游原有等待行为。 |
+| `OTOK_DRAIN_EXTENDED_SECONDS` | 不延长 | 仅当大于已有普通预算且不超过 1800 秒时生效。仅匹配 OpenAI Chat → Responses、智谱 Responses → Chat 和 Grok Responses → Responses 的实际 HTTP 出站路径。 |
+| `OTOK_VIDEO_RECONCILE_ENABLED` | `0` | 设 1 且命中部分计费放量时，允许后台定次查询。创建时在原待计费缓存记录是否使用创建时刻计算分时倍率，轮询和后台查询保持一致。 |
+
+普通 HTTP 沿用当前流空闲配置决定的断开总预算（通常 180 秒）。新接入的 HTTP 请求使用 180 秒。试延长可填 600 秒。上游持续发心跳不能重置总预算。响应头及读空闲仍可能先超时。原有 Claude 非流式专属预算和图片专属预算不由这个变量延长。新增等待与额外延长共用每进程 8 条、每账号 2 条、每用户 1 条上限，按并发槽 TTL 减掉已用时间并留 1 分钟收尾。满额时既有路径保持原预算，新接入路径立即取消。WebSocket 与视频后台查询另行限时。
+
+首次部署建议保持 0%，覆盖三天对账窗口后选一个账号和一个入口，先设 `OTOK_DRAIN_ENABLED=0`，依次放量 5%、25%、100%。确认用量归属和金额，再单独打开续读。观察到重复、跨轮、无凭据计费或并发名额不释放时，将比例退至 0，保留日志并按请求及 Key ID 核对去重表和余额。关闭新策略不影响旧版已经支持的断开后结算。
+
+### 对账和限制
+
+- 按 `client_request_id` 找 `otok.billing.partial`、`zero_terminal`、`no_submission`、`queue_dropped`、`pricing_failed`、`receipt`、`usage_write_failed`（均带 `otok.billing.` 前缀）。普通 HTTP 传输只保留出站类型、状态码和常见上游请求 ID 的 SHA-256 摘要。部分用量事件的 `enabled` 表示是否进入新策略。未放量时只观察计量，未对每条影子请求做完整渠道报价。
+- 提交任务与完成入账分开核对。旧日志 `gateway.nonstream_client_disconnected_billed` 仅说明拿到了转发结果。重点查看 `receipt.outcome` 的 applied、zero、deduplicated、conflict、failed、no_receipt。正常未断开的成功请求不逐条新增日志。`calculated_cost` 是本次计算的金额，去重或失败时不能算成新增实扣。计费与使用记录写入分开，缺使用记录时先查去重和事务，不换 ID 再扣。
+- 视频补查每进程最多 4 个任务，按 30、60、90 秒依次等待后查询，每次最多 12 秒。只查原账号，不下载或重发生成请求。订阅、复合分组、归属或创建快照不完整的任务不自动处理。进程重启不恢复定时查询，保留原用户轮询和 `otok.video.pending`、`otok.video.needs_reconciliation` 人工核对线索。
+- 本地回归在 `backend/` 执行 `go test -tags=unit ./...`。隔离数据库验证用 `DOCKER_HOST=unix://$HOME/.orbstack/run/docker.sock go test -tags=integration -run 'TestOtokDisconnectBillingEndToEnd|TestUsageBillingRepositoryApply|TestUsageBillingLaneCombiner_ConcurrentRequestsOfOneUser' ./internal/repository`。
 
 ## 分支与远端
 

@@ -46,10 +46,12 @@ func prepareSeedanceCompletionBilling(ctx context.Context, h *OpenAIGatewayHandl
 	}
 	pending, err := h.gatewayService.LoadGrokVideoPendingBilling(ctx, taskID, subject.UserID, key.ID)
 	if err != nil || pending == nil {
+		otokVideoAudit(taskID, subject.UserID, key.ID, "seedance_pending_missing") // otok
 		return nil
 	}
 	claimed, err := h.gatewayService.ClaimGrokVideoBilling(ctx, taskID, subject.UserID, key.ID)
 	if err != nil || !claimed {
+		otokVideoClaimError(err, taskID, subject.UserID, key.ID) // otok
 		return nil
 	}
 	merged := *result
@@ -59,5 +61,6 @@ func prepareSeedanceCompletionBilling(ctx context.Context, h *OpenAIGatewayHandl
 	merged.RequestID = service.StableGrokVideoBillingRequestID(taskID)
 	merged.ResponseID = taskID
 	merged.Duration = service.GrokVideoE2EDuration(pending.CreatedAt, time.Now())
+	merged.OtokVideoPricingAt = otokVideoPricingAt(pending) // otok
 	return &merged
 }

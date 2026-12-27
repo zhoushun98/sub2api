@@ -311,8 +311,9 @@ func doUpstreamRequest(client *http.Client, req *http.Request, drainTimeouts ...
 	if len(drainTimeouts) > 0 {
 		drainTimeout = drainTimeouts[0]
 	}
-	ctx, cancel := pkghttputil.NewUpstreamAttemptContext(req.Context(), drainTimeout)
+	ctx, cancel := pkghttputil.NewUpstreamAttemptContext(service.OtokUpstreamRoute(req), drainTimeout) // otok
 	resp, err := servertiming.Do(client, req.WithContext(ctx))
+	service.OtokObserveResponse(ctx, resp) // otok
 	if err != nil {
 		cancel()
 		return resp, err

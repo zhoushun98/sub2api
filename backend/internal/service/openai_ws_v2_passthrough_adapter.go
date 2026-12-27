@@ -1221,6 +1221,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			// Passthrough idle is enforced only after a completed turn by
 			// clientFrameConn. The relay-wide activity watchdog would also
 			// terminate a healthy active upstream turn.
+			OtokTrackTurns:                  OtokPartialUsageEnabled(ctx) || OtokDrainEnabled(ctx), // otok
+			UpstreamDrainTimeout:            s.otokWSDrainBudget(ctx),                              // otok
 			IdleTimeout:                     0,
 			FirstMessageType:                coderws.MessageText,
 			FirstMessageSent:                upstreamFirstMessageSent,
@@ -1371,6 +1373,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		},
 	})
 	if cause := context.Cause(ctx); cause != nil {
+		otokWSInterrupted(ctx, relayResult.OtokInterrupted, int(completedTurns.Load())+1, usageMeta, handshakeHeaders, hooks, cause) // otok
 		if isOpenAIWSSessionPreempted(ctx) {
 			return errOpenAIWSSessionPreempted
 		}
@@ -1414,6 +1417,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 
 	turnCount := int(completedTurns.Load())
 	if relayExit == nil {
+		if otokWSInterrupted(ctx, relayResult.OtokInterrupted, turnCount+1, usageMeta, handshakeHeaders, hooks, nil) { // otok
+			return nil
+		}
 		logOpenAIWSV2Passthrough(
 			"relay_completed account_id=%d request_id=%s terminal_event=%s duration_ms=%d c2u_frames=%d u2c_frames=%d dropped_frames=%d turns=%d",
 			account.ID,
@@ -1500,6 +1506,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		relayErr,
 		relayExit.WroteDownstream,
 	)
+	if otokWSInterrupted(ctx, relayResult.OtokInterrupted, turnCount+1, usageMeta, handshakeHeaders, hooks, turnErr) { // otok
+		return turnErr
+	}
 	if hooks != nil && hooks.AfterTurn != nil {
 		if hooks.TurnStarted != nil {
 			hooks.TurnStarted(turnCount+1, time.Now().Add(-result.Duration))

@@ -102,6 +102,9 @@ func (s *OpenAIGatewayService) forwardAnthropicViaNativeAnthropicEndpoint(
 	}
 
 	upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, clientStream)
+	if !clientStream && NonStreamDisconnectDrainFromContext(ctx) == nil {
+		upstreamCtx = OtokBillableUpstreamContext(ctx) // otok
+	}
 	upstreamReq, _, err := s.buildNativeAnthropicUpstreamRequest(upstreamCtx, c, account, body, apiKey, targetURL)
 	releaseUpstreamCtx()
 	if err != nil {

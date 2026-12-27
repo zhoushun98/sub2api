@@ -449,7 +449,7 @@ func (s *AntigravityGatewayService) consumeAntigravityCompatResponse(
 		c.Header("x-request-id", requestID)
 	}
 	streamResult, err := s.consumeAntigravityCompatSuccess(c, call, resp)
-	if err != nil {
+	if err != nil && !otokAntigravityPartial(ctx, streamResult, err) { // otok
 		return nil, err
 	}
 	if streamResult.usage == nil {
@@ -469,7 +469,7 @@ func (s *AntigravityGatewayService) consumeAntigravityCompatResponse(
 		FirstTokenMs:                  streamResult.firstTokenMs,
 		ReasoningEffort:               call.request.reasoningEffort,
 		ClientDisconnect:              streamResult.clientDisconnect,
-	}, nil
+	}, err // otok
 }
 
 func (s *AntigravityGatewayService) consumeAntigravityCompatSuccess(

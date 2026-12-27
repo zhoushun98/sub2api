@@ -190,6 +190,7 @@ func (h *GatewayHandler) WebSearch(c *gin.Context) {
 			continue
 		}
 		account = selected.Account
+		otokBindBillingAccount(c, account.ID) // otok
 		accountReleaseFunc = release
 
 		if isXSearch {

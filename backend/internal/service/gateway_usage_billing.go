@@ -453,6 +453,7 @@ func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog
 
 	applyCtx, cancelApply := detachedBillingContext(ctx)
 	result, err := repo.Apply(applyCtx, cmd)
+	otokBillingReceipt(ctx, usageLog, result, err) // otok
 	cancelApply()
 	if err != nil {
 		return false, err
@@ -738,6 +739,7 @@ func writeUsageLogBestEffort(ctx context.Context, repo UsageLogRepository, usage
 				defer fallbackCancel()
 			}
 			if _, syncErr := repo.Create(fallbackCtx, usageLog); syncErr != nil {
+				otokUsageWriteFailed(ctx, usageLog) // otok
 				logger.LegacyPrintf(logKey, "Create usage log sync fallback failed: %v", syncErr)
 			}
 		}
@@ -745,6 +747,7 @@ func writeUsageLogBestEffort(ctx context.Context, repo UsageLogRepository, usage
 	}
 
 	if _, err := repo.Create(usageCtx, usageLog); err != nil {
+		otokUsageWriteFailed(ctx, usageLog) // otok
 		logger.LegacyPrintf(logKey, "Create usage log failed: %v", err)
 	}
 }
@@ -1530,6 +1533,7 @@ func (s *GatewayService) calculateTokenCost(
 		Resolved:        resolved,
 	})
 	if err != nil {
+		otokPricingFailed(ctx) // otok
 		logger.LegacyPrintf("service.gateway", "Calculate cost failed: %v", err)
 		return &CostBreakdown{ActualCost: 0}
 	}

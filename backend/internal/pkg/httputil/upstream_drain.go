@@ -49,6 +49,9 @@ func NewUpstreamAttemptContext(parent context.Context, defaultTimeout time.Durat
 	if timeout <= 0 {
 		timeout = DefaultUpstreamDrainTimeout
 	}
+	if a := otokAttempt(parent, timeout, policy.timeout > 0); a != nil { // otok
+		return a.bind(policy.client, ctx, cancel) // otok
+	} // otok
 	var mu sync.Mutex
 	var timer *time.Timer
 	closed := false

@@ -586,6 +586,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		return nil, handleErr
 	}
 
+	otokCompatPartialPricing(c, result, handleErr, responsesBody, responsesReq.Reasoning) // otok
 	// Propagate ServiceTier and ReasoningEffort to result for billing
 	if handleErr == nil && result != nil {
 		if compatContinuationEnabled && promptCacheKey != "" && result.ResponseID != "" {
@@ -664,14 +665,14 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 	if err != nil {
 		var readErr *openAICompatBufferedReadError
 		if errors.As(err, &readErr) && readErr != nil {
-			return nil, readErr.cause
+			err = readErr.cause // otok
 		}
-		return nil, err
+		return otokCompatBufferedPartial(c, resp, usage, prior, originalModel, billingModel, upstreamModel, startTime, err) // otok
 	}
 
 	if finalResponse == nil {
 		writeAnthropicError(c, http.StatusBadGateway, "api_error", "Upstream stream ended without a terminal response event")
-		return nil, fmt.Errorf("upstream stream ended without terminal event")
+		return otokCompatBufferedPartial(c, resp, usage, prior, originalModel, billingModel, upstreamModel, startTime, fmt.Errorf("upstream stream ended without terminal event")) // otok
 	}
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
@@ -921,6 +922,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 		return nil, usage, acc, openAICompatPriorModelAudit{}, "", nil, errors.New("upstream response body is nil")
 	}
 	prior := newOpenAICompatPriorModelAudit(account)
+	var evidence otokCompatEvidence // otok
 	recordPrior := func(event *apicompat.ResponsesStreamEvent) {
 		prior.record(event)
 	}
@@ -1003,6 +1005,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 			if !ok {
 				if frame, ok := parser.Finish(); ok {
 					payload := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
+					evidence.observe(c, payload) // otok
 					payload = string(restoreCodexToolNamesFromContext(c, []byte(payload)))
 					outputSlots.Observe([]byte(payload))
 					var event apicompat.ResponsesStreamEvent
@@ -1012,20 +1015,20 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 						recordPrior(&event)
 						if response := openAICompatTerminalResponse(&event, []byte(payload)); isOpenAICompatResponsesTerminalEvent(event.Type) && response != nil {
 							if event.Usage != nil {
-								usage = copyOpenAIUsageFromResponsesUsage(event.Usage)
+								otokCompatTerminalUsage(c, &usage, event.Usage) // otok
 								if response.Usage == nil {
 									response.Usage = event.Usage
 								}
 							}
 							if response.Usage != nil {
-								usage = copyOpenAIUsageFromResponsesUsage(response.Usage)
+								otokCompatTerminalUsage(c, &usage, response.Usage) // otok
 							}
 							outputSlots.fillTerminalOutput(event.Type, response)
 							return response, usage, acc, prior, event.Type, []byte(payload), nil
 						}
 					}
 				}
-				return nil, usage, acc, prior, "", nil, nil
+				return nil, evidence.partial(usage), acc, prior, "", nil, nil // otok
 			}
 			resetTimeout()
 			if ev.err != nil {
@@ -1035,17 +1038,18 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 						zap.String("request_id", requestID),
 					)
 				}
-				return nil, usage, acc, prior, "", nil, &openAICompatBufferedReadError{cause: ev.err}
+				return nil, evidence.partial(usage), acc, prior, "", nil, &openAICompatBufferedReadError{cause: ev.err} // otok
 			}
 
 			if isOpenAICompatDoneSentinelLine(ev.line) {
-				return nil, usage, acc, prior, "", nil, nil
+				return nil, otokCompatDoneUsage(c, usage), acc, prior, "", nil, nil // otok
 			}
 			frame, ok := parser.AddLine(ev.line)
 			if !ok {
 				continue
 			}
 			payload := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
+			evidence.observe(c, payload) // otok
 			payload = string(restoreCodexToolNamesFromContext(c, []byte(payload)))
 			outputSlots.Observe([]byte(payload))
 
@@ -1064,13 +1068,13 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 
 			if response := openAICompatTerminalResponse(&event, []byte(payload)); isOpenAICompatResponsesTerminalEvent(event.Type) && response != nil {
 				if event.Usage != nil {
-					usage = copyOpenAIUsageFromResponsesUsage(event.Usage)
+					otokCompatTerminalUsage(c, &usage, event.Usage) // otok
 					if response.Usage == nil {
 						response.Usage = event.Usage
 					}
 				}
 				if response.Usage != nil {
-					usage = copyOpenAIUsageFromResponsesUsage(response.Usage)
+					otokCompatTerminalUsage(c, &usage, response.Usage) // otok
 				}
 				outputSlots.fillTerminalOutput(event.Type, response)
 				return response, usage, acc, prior, event.Type, []byte(payload), nil
@@ -1082,7 +1086,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 				zap.String("request_id", requestID),
 				zap.Duration("interval", streamInterval),
 			)
-			return nil, usage, acc, prior, "", nil, fmt.Errorf("stream data interval timeout")
+			return nil, evidence.partial(usage), acc, prior, "", nil, fmt.Errorf("stream data interval timeout") // otok
 		}
 	}
 }
@@ -1222,14 +1226,14 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		if isTerminalEvent {
 			terminalEventType = eventType
 			if event.Usage != nil {
-				usage = copyOpenAIUsageFromResponsesUsage(event.Usage)
+				otokCompatTerminalUsage(c, &usage, event.Usage) // otok
 			}
 			if event.Response != nil {
 				if id := strings.TrimSpace(event.Response.ID); id != "" {
 					responseID = id
 				}
 				if event.Response.Usage != nil {
-					usage = copyOpenAIUsageFromResponsesUsage(event.Response.Usage)
+					otokCompatTerminalUsage(c, &usage, event.Response.Usage) // otok
 				}
 			}
 			if eventType == "response.incomplete" {

@@ -204,6 +204,7 @@ func (s *GatewayService) executeBedrockUpstream(
 			return nil, err
 		}
 
+		upstreamReq = upstreamReq.WithContext(OtokBillableUpstreamContext(upstreamReq.Context())) // otok
 		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, nil)
 		if err != nil {
 			if resp != nil && resp.Body != nil {
