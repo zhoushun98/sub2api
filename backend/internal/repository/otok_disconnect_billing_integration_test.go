@@ -23,6 +23,7 @@ import (
 // 经实际 HTTP 转发、结算事务、去重表和使用日志验证断开后的计量。
 func TestOtokDisconnectBillingEndToEnd(t *testing.T) {
 	t.Setenv("OTOK_BILLING_ROLLOUT_PERCENT", "100")
+	defer gin.SetMode(gin.Mode())
 	gin.SetMode(gin.TestMode)
 	client := testEntClient(t)
 	for _, phase := range []string{"partial", "terminal", "unknown", "shadow", "conflicting_ids"} {
@@ -32,9 +33,23 @@ func TestOtokDisconnectBillingEndToEnd(t *testing.T) {
 			}
 			var calls atomic.Int32
 			id := uuid.NewString()
+			// 结算会自行提交事务，不能用 testEntTx 回滚。按依赖逆序只清理本例创建的行。
+			cleanup := func(query string, rowID int64) {
+				t.Cleanup(func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					_, err := integrationDB.ExecContext(ctx, query, rowID)
+					require.NoError(t, err)
+				})
+			}
 			user := mustCreateUser(t, client, &service.User{Email: id + "@example.com", PasswordHash: "hash", Balance: 100})
+			cleanup("DELETE FROM users WHERE id=$1", user.ID)
 			key := mustCreateApiKey(t, client, &service.APIKey{UserID: user.ID, Key: "sk-test-" + id, Name: "test"})
+			cleanup("DELETE FROM api_keys WHERE id=$1", key.ID)
 			account := mustCreateAccount(t, client, &service.Account{Name: "test-" + id, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey})
+			cleanup("DELETE FROM accounts WHERE id=$1", account.ID)
+			cleanup("DELETE FROM usage_billing_dedup WHERE api_key_id=$1", key.ID)
+			cleanup("DELETE FROM usage_logs WHERE api_key_id=$1", key.ID)
 			clientCtx, cancel := context.WithCancel(context.WithValue(t.Context(), ctxkey.ClientRequestID, id))
 			defer cancel()
 			ctx, finish := service.OtokWatchBilling(clientCtx, "/v1/responses")
