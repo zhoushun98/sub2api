@@ -78,6 +78,8 @@
 
 ## 前端
 
+发版依赖校正（`0.2.32-otok.4`）只改 `frontend/pnpm-lock.yaml`。沿用上游 `package.json` 的版本范围，axios 锁至 1.21.0，es-toolkit 锁至 1.53.1，对应 GHSA-6746-99mh-37fc、GHSA-mc5p-3gj7-h877。合并上游时若两项均达到修复版本就跟随上游，保留原审计规则。
+
 | 文件 | 位置 | 改动 | 目的 |
 | --- | --- | --- | --- |
 | `frontend/src/components/payment/providerConfig.ts` | 文件头 import | `import { OTOK_PROVIDER_CONFIG_FIELDS, OTOK_PROVIDER_SUPPORTED_TYPES } from '@/otok/payment'` | — |
