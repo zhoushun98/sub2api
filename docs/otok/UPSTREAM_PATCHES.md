@@ -5,7 +5,7 @@
 同步上游起冲突时，先以官方代码为准解决冲突，再按本表逐条把钩子补回去。
 
 - 用 `git grep -n "otok" -- ':!docs' ':!*otok*'` 可以快速核对钩子是否都在。
-- 基线：v0.2.32（`998890b2d`，即 tag 本身）。
+- 基线：v0.2.33（`efc24fdc0`，即 tag 本身）。
 
 ## 后端
 
@@ -22,6 +22,7 @@
 | `backend/internal/handler/wire.go` | `ProvideSystemHandler` | `admin.NewSystemHandler(newOtokUpdateGuard(updateService), lockService)` | 禁用在线更新和回滚 |
 | 同上 | `ProvideHandlers` 参数末尾和返回值 | 新增 `otokHandlers *OtokHandlers` 参数与 `Otok: otokHandlers` 字段 | wire 注入 |
 | `backend/internal/handler/gateway_handler.go` | `Messages`，Anthropic 分支 `for {` 主循环之前 | `defer otokStartClaudeKeepalive(c, reqStream)()` | Claude 请求等上游超过 45 秒后先回 200 并定期写心跳，防止 Cloudflare 约 120 秒断开：非流式写空白（断开后上游照扣费、用户拿不到结果），流式在拿到上游响应头之前写 SSE `event: ping`（否则客户端收到 524）。心跳不计入 `Size()` / `Written()`，失败切换等上游判断不变。v0.2.30 上游在同一函数里加了 `prepareNonStreamDisconnectDrain`（非流式断开后继续等上游并记账），两者互不影响：它不改 `c.Request.Context()` 的取消语义，心跳仍在客户端断开时停止；实现在 `handler/otok_claude_nonstream_keepalive.go`、`handler/otok_claude_stream_keepalive.go` |
+| `backend/internal/handler/ops_error_logger.go` | `writeErrorEvent`（v0.2.33 新增）开头 | `writer = otokStopSSEKeepalive(writer)` | 上游靠 `writer.(*opsCaptureWriter)` 判断 `event: error` 是否已经发过；Claude 流式请求的 `c.Writer` 外面包着保活 writer，不拆开就认不出来，客户端会收到两个 error 事件。先停心跳再拆，避免心跳插进错误事件中间；实现在 `handler/otok_claude_stream_keepalive.go`。上游自带的 `TestGatewayMessages_UpstreamCutAfterContentSendsOneErrorEvent` 会校验 |
 | `backend/internal/service/openai_gateway_forward.go` | `Forward` 的 HTTP 错误处理，`invalidEncryptedContentError :=` 的 `\|\|` 条件里 | 加一行 `otokIsInvalidEncryptedContextError(upstreamCode, upstreamMsg) \|\|` | 中转上游用 `encrypted_context_invalid` 或笼统的 `invalid_request` 报告加密上下文失效时，同样走上游的「剥掉密文、同号重试一次并记入失效列表」；实现在 `service/otok_encrypted_context.go` |
 | `backend/internal/repository/channel_monitor_v2_repo.go` | `GetConfig` 扫描完成之后、`UpdateConfig` 序列化 `platforms` 之后 | 各加一行 `cfg.GroupIDs = otokLiveChannelMonitorV2GroupIDs(ctx, r.db, cfg.GroupIDs)` | 读写渠道监控 V2 配置时剔除已删除分组：上游删分组不清理 `group_ids`，设置面板又只列现存分组，残留的 id 取消不掉，已删除分组的卡片会一直留在渠道状态页（管理员视角）。勾选的分组全被删光时保留原值（空列表 = 全部分组）；实现在 `repository/otok_channel_monitor_v2.go` |
 | `backend/internal/service/channel_monitor_v2_error_taxonomy.go` | `ClassifyChannelMonitorV2Error`，上游 `quota_or_balance` 判断之后、`account_pool_unavailable` 之前 | 3 行：`if otokChannelMonitorV2ClientQuota(text) { return "quota_or_balance" }` | 本站拦下的用户 / key 额度用完（429）归为 `quota_or_balance`，不再落到「429 → `rate_or_capacity`」被算进分组可用率。这个函数用于后台错误明细，与下一条的聚合 SQL 保持一致；实现在 `service/otok_channel_monitor_v2.go` |
@@ -54,7 +55,7 @@
 | `service/gateway_usage_billing.go`、`service/openai_gateway_usage.go` | `applyUsageBilling` 在 Apply 返回后记录回执，`writeUsageLogBestEffort` 标记最终写失败。通用和 OpenAI 计价失败时补追踪。 |
 | `service/openai_gateway_forward.go`、`service/openai_gateway_grok.go` | `Forward`、`forwardGrokResponses` 出错时保留最终有效快照，沿用正常结果构造，跳过成功绑定，交还原错误。 |
 | `service/openai_gateway_passthrough.go`、`service/openai_gateway_response_handling.go` | 普通与透传各自的流式读取、非流式读取、SSE 聚合、首次写失败、错误返回和绑定分支。区分中断与明确失败，拒绝跨响应 ID 部分计量，限制错误体解析，跳过心跳。 |
-| `service/openai_gateway_chat_completions.go`、`service/openai_gateway_messages.go` | 兼容转发层保留计价字段，聚合读错或缺终帧交回部分结果，流式终帧处理独立推理。 |
+| `service/openai_gateway_chat_completions.go`、`service/openai_gateway_messages.go` | 兼容转发层保留计价字段，聚合读错或缺终帧交回部分结果，流式终帧处理独立推理。两处聚合读错都先走上游的 `newOpenAICompatBufferedReadFailoverError`（v0.2.33 起 Messages 也走），判定换号的不结算。聚合函数 v0.2.33 改名为 `readOpenAICompatBufferedTerminalWithImages`，多返回一个 `imageCounter`。 |
 | `service/openai_gateway_cc_pipeline.go`、`service/openai_gateway_chat_completions_raw.go` | `scanCCStream`、`streamRawChatCompletions` 监测零用量覆盖与含正文的进度帧。 |
 | `service/openai_gateway_chat_completions_anthropic_native.go`、`service/openai_gateway_responses_anthropic_native.go`、`service/openai_gateway_messages_anthropic_native.go` | 原生 Anthropic 兼容聚合在读空闲中断时保留用量，Messages 非流式缺少专属策略时接入有界等待。 |
 | `service/gateway_forward_as_chat_completions.go`、`service/gateway_forward_as_responses.go`、`service/gateway_upstream_response.go` | 两个 Claude 桥按客户端流式标记选时限，`handleStreamingResponse` 在 EOF 或读错时检查缺尾部分隔符的完整计量。 |
@@ -78,7 +79,7 @@
 
 ## 前端
 
-发版依赖校正（`0.2.32-otok.4`）只改 `frontend/pnpm-lock.yaml`。沿用上游 `package.json` 的版本范围，axios 锁至 1.21.0，es-toolkit 锁至 1.53.1，对应 GHSA-6746-99mh-37fc、GHSA-mc5p-3gj7-h877。合并上游时若两项均达到修复版本就跟随上游，保留原审计规则。
+`frontend/pnpm-lock.yaml` 从 v0.2.33 起和上游一致。`0.2.32-otok.4` 曾单独把 axios、es-toolkit 锁到修复版本，上游 v0.2.33 已更新到更高版本，这处改动撤掉。
 
 | 文件 | 位置 | 改动 | 目的 |
 | --- | --- | --- | --- |

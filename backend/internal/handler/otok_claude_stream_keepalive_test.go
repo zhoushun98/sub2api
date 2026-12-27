@@ -108,6 +108,28 @@ func TestOtokSSEKeepalive_LateErrorBecomesErrorEvent(t *testing.T) {
 }
 
 // 等账号并发槽时 concurrency helper 先写了 ping：不停心跳，之后继续保活等上游响应头。
+// v0.2.33 起上游的 writeErrorEvent 靠 ops writer 判断 error 事件是否已发出，外面包着保活 writer 时也要认得出来。
+func TestOtokSSEKeepalive_WriteErrorEventNotDuplicated(t *testing.T) {
+	const failure = `data: {"type":"error","error":{"type":"upstream_error","message":"boom"}}` + "\n\n"
+	for _, alreadySent := range []bool{false, true} {
+		c, rec := newOtokKeepaliveTestContext()
+		ops := acquireOpsCaptureWriter(c.Writer)
+		c.Writer = ops
+		stop := otokStartSSEKeepalive(c, 5*time.Millisecond)
+		w := waitOtokSSEKeepaliveCommitted(t, c)
+		if alreadySent {
+			_, _ = c.Writer.WriteString("event: error\n" + failure)
+		}
+		require.NoError(t, writeErrorEvent(c.Writer, failure))
+		padding := otokSSEPadding(w)
+		time.Sleep(20 * time.Millisecond)
+		require.Equal(t, padding, otokSSEPadding(w), "写出错误事件后不应再有心跳")
+		stop()
+		require.Equal(t, 1, strings.Count(rec.Body.String(), "event: error\n"), rec.Body.String())
+		releaseOpsCaptureWriter(ops)
+	}
+}
+
 func TestOtokSSEKeepalive_ConcurrencyPingKeepsHeartbeat(t *testing.T) {
 	c, rec := newOtokKeepaliveTestContext()
 	stop := otokStartSSEKeepalive(c, 3*time.Millisecond)

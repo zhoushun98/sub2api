@@ -101,7 +101,8 @@ func TestOtokCompatBufferedErrors(t *testing.T) {
 			{"cross_response", otokCompatProgress + "data: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_2\",\"usage\":{\"output_tokens\":9}}}\n\n", nil, false, true, false, false},
 			{"explicit_error", otokCompatProgress + "data: {\"type\":\"error\",\"error\":{\"message\":\"rejected\"}}\n\n", nil, false, true, false, false},
 			{"done_without_terminal", otokCompatProgress + "data: [DONE]\n\n", nil, false, true, false, false},
-			{"read_failure", otokCompatProgress, io.ErrUnexpectedEOF, false, true, path == "messages", path == "chat"},
+			// v0.2.33 起 Messages 和 Chat 一样，出字前读错交给上游换号，换号的尝试不能结算。
+			{"read_failure", otokCompatProgress, io.ErrUnexpectedEOF, false, true, false, true},
 			{"disabled", otokCompatProgress, context.Canceled, true, false, false, false},
 			{"no_counter", `data: {"type":"ping","usage":{"input_tokens":50}}` + "\n\n", context.Canceled, true, true, false, false},
 			{"invalid", `data: {"type":"response.in_progress","usage":{"input_tokens":50`, context.Canceled, true, true, false, false},

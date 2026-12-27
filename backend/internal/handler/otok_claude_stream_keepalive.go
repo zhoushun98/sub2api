@@ -156,6 +156,17 @@ func (w *otokSSEKeepaliveWriter) halt() {
 	w.mu.Unlock()
 }
 
+// otokStopSSEKeepalive 停止心跳并返回里层 writer，供上游按具体类型识别 ops writer（writeErrorEvent
+// 靠它判断 error 事件是否已经发过）。先停再拆，保证之后的写入不会和心跳交错；其他 writer 原样返回。
+func otokStopSSEKeepalive(writer gin.ResponseWriter) gin.ResponseWriter {
+	w, ok := writer.(*otokSSEKeepaliveWriter)
+	if !ok {
+		return writer
+	}
+	w.halt()
+	return w.ResponseWriter
+}
+
 func (w *otokSSEKeepaliveWriter) haltLocked() {
 	if !w.halted {
 		w.halted = true
