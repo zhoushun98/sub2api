@@ -208,6 +208,7 @@ func (s *GeminiMessagesCompatService) ForwardInteractions(
 			return nil, "", s.writeGoogleError(c, http.StatusBadGateway, err.Error())
 		}
 		requestIDHeader = idHeader
+		upstreamReq = upstreamReq.WithContext(WithHTTPUpstreamProfile(upstreamReq.Context(), HTTPUpstreamProfileLongStream))
 
 		resp, err = otokCall.send(s.httpUpstream, upstreamReq, proxyURL, account) // otok
 		if err != nil {

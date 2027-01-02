@@ -156,6 +156,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 			return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadGateway, "upstream_error", err.Error())
 		}
 		requestIDHeader = idHeader
+		upstreamReq = upstreamReq.WithContext(WithHTTPUpstreamProfile(upstreamReq.Context(), HTTPUpstreamProfileLongStream))
 
 		resp, err = otokCall.send(s.httpUpstream, upstreamReq, proxyURL, account) // otok
 		if err != nil {

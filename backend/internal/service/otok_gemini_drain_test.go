@@ -68,6 +68,7 @@ func TestOtokGeminiDetachedInference(t *testing.T) {
 				result, err := otokGeminiRun(svc, c, acct, mode, false)
 				require.NoError(t, err)
 				require.True(t, observed)
+				require.Equal(t, HTTPUpstreamProfileLongStream, HTTPUpstreamProfileFromContext(stub.lastReq.Context()))
 				require.Equal(t, 1, stub.calls)
 				require.Same(t, orig, c.Writer)
 				require.NotNil(t, result)

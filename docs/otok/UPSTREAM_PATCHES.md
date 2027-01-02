@@ -5,7 +5,7 @@
 同步上游起冲突时，先以官方代码为准解决冲突，再按本表逐条把钩子补回去。
 
 - 用 `git grep -n "otok" -- ':!docs' ':!*otok*'` 可以快速核对钩子是否都在。
-- 基线：v0.2.34（`73c6954c4`，即 tag 本身）。
+- 基线：v0.2.35（`ec1dc6514`，即 tag 本身）。
 
 ## 后端
 
@@ -61,7 +61,7 @@
 | `service/gateway_forward_as_chat_completions.go`、`service/gateway_forward_as_responses.go`、`service/gateway_upstream_response.go` | 两个 Claude 桥按客户端流式标记选时限，`handleStreamingResponse` 在 EOF 或读错时检查缺尾部分隔符的完整计量。 |
 | `service/antigravity_gateway_retry.go`、`service/antigravity_gateway_upstream.go`、`service/gateway_bedrock.go` | 初发、SmartRetry、单账号重试、直接转发与 Bedrock 的真正推理请求绑定原始客户端取消信号。 |
 | `service/antigravity_gateway_claude.go`、`service/antigravity_gateway_compat.go`、`service/antigravity_gateway_streaming.go` | `Forward`、`consumeAntigravityCompatResponse`、`streamGeminiSSEAsClaude` 中断时带回可用计量和原始错误。 |
-| `service/gemini_messages_compat_service.go`、`service/gemini_chat_completions_compat_service.go`、`service/gemini_interactions_service.go` | Forward、ForwardNative 与兼容入口安装临时 writer、转发和还原。流式读错、JSON 和 SSE 聚合、信号判定、图片数、Responses 终帧分别按可验证用量收尾。 |
+| `service/gemini_messages_compat_service.go`、`service/gemini_chat_completions_compat_service.go`、`service/gemini_interactions_service.go` | Forward、ForwardNative 与兼容入口安装临时 writer、转发和还原。转发改用续读 context 时沿用调用方设置的传输 profile（v0.2.35 起上游给 Gemini 请求加了 HTTP/2 PING 保活）。流式读错、JSON 和 SSE 聚合、信号判定、图片数、Responses 终帧分别按可验证用量收尾。 |
 | `handler/gemini_v1beta_handler.go`、`handler/gemini_interactions_handler.go` | `GeminiV1BetaModels` 和 `GeminiV1BetaInteractions` 的最终非重试错误上交有效计量。 |
 | `handler/gateway_web_search.go`、`service/openai_alpha_search.go`、`service/gateway_systemone.go`、`service/gateway_service.go` | 记录独立搜索选中的账号。两个 Alpha Search 请求构造器、`ForwardSystemOne`、`DoGrokNativeResponsesJSON` 仅解绑已准入的上游请求。 |
 | `service/openai_ws_forwarder_ingress.go`、`service/openai_ws_http_bridge.go` | 原生 WS 轮次和 HTTP 桥的读写边界分别安装单轮时限、响应 ID、错误分类及部分快照，保留外部控制取消。 |

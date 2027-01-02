@@ -67,7 +67,9 @@ func (f *otokGeminiForward) send(upstream HTTPUpstream, req *http.Request, proxy
 		return nil, err
 	}
 	if f.cancel != nil {
-		req = req.WithContext(OtokBillableUpstreamContext(f.client))
+		// 换成续读 context 时要带上调用方设置的传输 profile，否则会丢掉长流的 HTTP/2 PING 保活。
+		profile := HTTPUpstreamProfileFromContext(req.Context())
+		req = req.WithContext(WithHTTPUpstreamProfile(OtokBillableUpstreamContext(f.client), profile))
 	}
 	return upstream.Do(req, proxy, account.ID, account.Concurrency)
 }
